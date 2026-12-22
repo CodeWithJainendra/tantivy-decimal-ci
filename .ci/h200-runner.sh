@@ -2,7 +2,8 @@
 # h200-runner.sh <owner/repo> : run ON the H200 as root, by the repository owner.
 # Registers a repository-level self-hosted runner (labels self-hosted,h200) for that repo only,
 # under its own unprivileged user `ghrunner` (not in the docker group), with its work dir in /data/ghrunner.
-# The registration token is fetched here by `gh` with the owner's login; nothing is stored in the repo.
+# The owner passes the one-hour registration token from the repo page (Settings > Actions > Runners >
+# New self-hosted runner) as RUNNER_TOKEN, or this fetches one with `gh` if gh is logged in. Nothing is stored.
 # Remove later with:  sudo -u ghrunner /data/ghrunner/svc.sh stop/uninstall  and  ./config.sh remove.
 set -euo pipefail
 repo=${1:?owner/repo}
@@ -20,7 +21,8 @@ NODE=v24.11.0
 [ -x /data/ghrunner/node/bin/node ] || { sudo -u ghrunner curl -fsSL -o node.tar.xz "https://nodejs.org/dist/$NODE/node-$NODE-linux-x64.tar.xz" \
   && sudo -u ghrunner mkdir -p node && sudo -u ghrunner tar xJf node.tar.xz -C node --strip-components=1 && rm -f node.tar.xz; }
 sudo -u ghrunner bash -c 'echo "/home/ghrunner/.cargo/bin:/data/ghrunner/node/bin:/usr/local/bin:/usr/bin:/bin" > /data/ghrunner/.path'
-tok=$(gh api -X POST "repos/$repo/actions/runners/registration-token" --jq .token)
+tok=${RUNNER_TOKEN:-}
+[ -n "$tok" ] || tok=$(gh api -X POST "repos/$repo/actions/runners/registration-token" --jq .token)
 sudo -u ghrunner ./config.sh --unattended --url "https://github.com/$repo" --token "$tok" \
   --name h200 --labels h200 --work _work --replace
 unset tok
