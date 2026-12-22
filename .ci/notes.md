@@ -64,3 +64,16 @@ Hashes: description a8197e0e, Dockerfile 36835dcd, test.patch df48c3e1 (144334 B
   nightly rustfmt; test.sh digests updated. H200: gold 50/50 three times, lib 1363 pass, cargo +nightly fmt --all
   clean, clippy clean.
 - Full Test Quality procedure; Solution Quality scope: composite (v28k), null (v28l), indexed arrays (v28m), perf.
+
+## Round v28n (supersedes v28m; this is the bundle to review)
+
+Changes since v28m, from the v28m CI round:
+- Solution (SolQ B1): `validate_decimal_values` also refuses `null` (alone or inside an array) on an INDEXED decimal
+  field with "Expected a Decimal for field ...", before any writer; the next document on a SingleSegmentIndexWriter
+  indexes normally (checked for INDEXED|FAST|STORED and INDEXED|STORED). On FAST/STORED-only fields null is still
+  accepted and adds nothing, as base's u64 field.
+- Tests (TQ F1, F2): QueryParser rejects `price:+4`, `post:.5`, `price:1.`, `price: IN [+1 2]`, `column:[.5 TO *]`,
+  `post:[0 TO 1.]`; a decimal_range band `{"from":"2.50","to":"10"}` counts 2. test.sh digests updated.
+- Left as residual risk from the v28m round: TQ F3/F4 relaxations (skeptics split, low risk); SolQ P1 terms by avg
+  with a max beside it at +4-5 % in one build (layout-dependent, other terms rows flat, control 1.00).
+- Scope: Test Quality full; Solution Quality limited to the segment_writer change and a re-check of its v28m items.

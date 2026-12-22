@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..9066e96
+index 0000000..bb597b4
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -57,8 +57,8 @@ index 0000000..9066e96
 +
 +digests = {
 +    "tests/decimal_cases_0a499e/edges.rs": "6244d7f31da529a8e8550e4bb4be6c84a49e28ad3c26f7e1712c3bdef9b6230b",
-+    "tests/decimal_cases_0a499e/facets.rs": "66a458f70f273c334b936ee62bdc3d739b8993f931ee0d9f6dc1a14c539a2bc6",
-+    "tests/decimal_cases_0a499e/main.rs": "6611460e0d41a993706f7912279e1cee441340049daa7dcdc26ec3b2918dec16",
++    "tests/decimal_cases_0a499e/facets.rs": "07e98ec0eeaa14a4dd2440cf6bdaf493fbea2db6005b9fd2cbff650ba00674ee",
++    "tests/decimal_cases_0a499e/main.rs": "52b7600f045d7e3cbcdf39360de8385be763cfe22450f03ac36ae8b875020604",
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
 +    "tests/decimal_cases_0a499e/reports.rs": "9f080272c40869c139313891a8de7827c91c5648e5b133083cda3963bbc75538",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
@@ -837,10 +837,10 @@ index 0000000..6223a7a
 +}
 diff --git a/tests/decimal_cases_0a499e/facets.rs b/tests/decimal_cases_0a499e/facets.rs
 new file mode 100644
-index 0000000..43f9104
+index 0000000..6159ee4
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/facets.rs
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,438 @@
 +use tantivy::{IndexSettings, IndexSortByField};
 +
 +use super::*;
@@ -873,6 +873,7 @@ index 0000000..43f9104
 +        {"key":"empty","from":"11","to":"12"},
 +        {"key":"overlap","from":"-10","to":"0.01"},
 +        {"key":"one cent","from":CENT,"to":NEXT},
++        {"key":"finer lower bound","from":"2.50","to":"10"},
 +    ]);
 +    for field in ["column", "price"] {
 +        let req = json!({"prices":{"decimal_range":{"field":field,"ranges":ranges}}});
@@ -906,7 +907,8 @@ index 0000000..43f9104
 +                ["again", 4],
 +                ["empty", 0],
 +                ["overlap", 5],
-+                ["one cent", 1]
++                ["one cent", 1],
++                ["finer lower bound", 2]
 +            ])
 +        );
 +    }
@@ -1279,10 +1281,10 @@ index 0000000..43f9104
 +}
 diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
 new file mode 100644
-index 0000000..9c916da
+index 0000000..b4e955c
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/main.rs
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,909 @@
 +mod edges;
 +mod facets;
 +mod paging;
@@ -1455,6 +1457,12 @@ index 0000000..9c916da
 +        "post:NaN",
 +        "price: IN [1 2e1]",
 +        "column:[2e1 TO *]",
++        "price:+4",
++        "post:.5",
++        "price:1.",
++        "price: IN [+1 2]",
++        "column:[.5 TO *]",
++        "post:[0 TO 1.]",
 +    ] {
 +        ::std::assert!(parser.parse_query(query).is_err(), "{query}");
 +    }
