@@ -35,3 +35,13 @@ call through a `SeenDocs` type parameter of `CompositeKeyVisitor`: requests with
 `CountEveryOccurrence` (always true, inlined), so their per-key path has no extra branch or argument; decimal
 requests use the side vector of v28j. H200 perf (GitHub SolQ harness, layouts A/B, 8 alternating rounds vs base):
 composite size 10/100/1000 and string+u64 within 0.98-1.05; v28i was 1.09-1.11 on sizes 10/100.
+
+## Round v28l (supersedes v28k; tests identical)
+
+solution.patch changes only in src/indexer/segment_writer.rs: `validate_decimal_values` now skips a null value
+(alone or as an array element), as base does for a u64 FAST/STORED field. A Paperclip Solution Quality round had
+found `OwnedValue::Null` refused at commit on FAST/STORED decimal fields. INDEXED decimal fields still refuse null and
+arrays exactly as base's INDEXED u64 field does ("Expected a U64"). H200: 50/50 task tests, 9/9 numeric_fields,
+lib 1363 pass / 8 ignored. Composite perf unchanged from v28k (control 0.99-1.02; v28k 1.02-1.05).
+Scope for Solution Quality: the v28k composite change and its perf against base, the null change, and the earlier
+findings listed above.

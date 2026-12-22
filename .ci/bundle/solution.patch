@@ -5401,7 +5401,7 @@ index cc520c0..f5a73f0 100644
 +                self.merge_ordered_columns(&columns, asc, &mut sorted_doc_ids);
              }
 diff --git a/src/indexer/segment_writer.rs b/src/indexer/segment_writer.rs
-index dfb0880..b2b5601 100644
+index dfb0880..561963e 100644
 --- a/src/indexer/segment_writer.rs
 +++ b/src/indexer/segment_writer.rs
 @@ -5,4 +5,4 @@
@@ -5411,7 +5411,7 @@ index dfb0880..b2b5601 100644
 +use crate::schema::document::{Document, ErasedDocument, ReferenceValue};
 +use crate::schema::{Decimal, FieldEntry, FieldType, Schema, Value};
  use crate::store::StorePluginWriter;
-@@ -10,2 +10,36 @@
+@@ -10,2 +10,40 @@
  
 +/// Typed documents carry no schema. The segment writer checks them before any
 +/// mutation, and the public fast-field writer can also be used independently.
@@ -5444,25 +5444,29 @@ index dfb0880..b2b5601 100644
 +        }
 +        return Ok(());
 +    }
++    // A null value adds nothing to the field, as for the other field types.
++    if value.as_value().is_null() {
++        return Ok(());
++    }
 +    validate_decimal_value(entry, value.as_decimal())
 +}
 +
  fn remap_doc_opstamps(
-@@ -38,2 +72,3 @@
+@@ -38,2 +76,3 @@
      schema: Schema,
 +    has_decimal_fields: bool,
  }
-@@ -65,2 +100,5 @@
+@@ -65,2 +104,5 @@
              .collect::<crate::Result<Vec<_>>>()?;
 +        let has_decimal_fields = schema
 +            .fields()
 +            .any(|(_, entry)| matches!(entry.field_type(), FieldType::Decimal(_)));
          Ok(Self {
-@@ -73,2 +111,3 @@
+@@ -73,2 +115,3 @@
              doc_opstamps: Vec::with_capacity(1_000),
 +            has_decimal_fields,
              schema,
-@@ -181,2 +220,12 @@
+@@ -181,2 +224,12 @@
          let doc_id = self.max_doc;
 +        // Documents built through the typed API do not carry a schema. Check their
 +        // scale before any writer sees the document, including stored-only values.
