@@ -92,3 +92,7 @@ Changes since v28m, from the v28m CI round:
 - The Test Quality v28o candidate edit applied unchanged (edges.rs, main.rs, reports.rs; test.sh digests updated). It covers S-A1 (decode-time refusal accepted), A1 (ip_addr pin removed), B1-1, S-B1, EMPTYCHILD, R2-1, LZ, B2-1, EMPTY-ORDER, COERCE, B2-2. TIE left out on purpose (base behaviour, skeptics split).
 - Gold 50/50 three times on x86_64, nightly fmt clean, all test.sh digests verified.
 - Please confirm the twelve v28o items are closed, re-check the new assertions for fairness against the description, and rank anything new by paid risk. Rounds have been finding only low or low-medium items in rarely used APIs; say plainly whether a paid run would likely fail on what remains.
+
+## Round v28q (supersedes v28p)
+
+- Test Quality v28p candidate edit applied unchanged (COERCE cell removed, trailing-zero literals in every entry point, empty-price ordering in both directions). solution.patch unchanged (c1d899ea).

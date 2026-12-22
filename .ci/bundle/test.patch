@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..614c426
+index 0000000..3e63f79
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -56,11 +56,11 @@ index 0000000..614c426
 +    ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
 +
 +digests = {
-+    "tests/decimal_cases_0a499e/edges.rs": "4e009402b38cc01f131988465cb8d9d21fc1eb8d02975e799a67cf4746ba4c66",
++    "tests/decimal_cases_0a499e/edges.rs": "ce47c57d2251f79038b75d4f4a605dc163e55484f86b0fcdca76a417d7ed03f4",
 +    "tests/decimal_cases_0a499e/facets.rs": "07e98ec0eeaa14a4dd2440cf6bdaf493fbea2db6005b9fd2cbff650ba00674ee",
-+    "tests/decimal_cases_0a499e/main.rs": "7da7c5693b93d7f6cdb77902a3269db2ad1f98013e1b797bee891c03e18780c6",
++    "tests/decimal_cases_0a499e/main.rs": "5e0734d881f5b39fcfac9d705b01fe8e47709e6656f2b7756fd898f9d869cb62",
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
-+    "tests/decimal_cases_0a499e/reports.rs": "7b06872a8130e7d2c39583ac2a588e0c753d1ad76c1fde87af940a53f570d883",
++    "tests/decimal_cases_0a499e/reports.rs": "091381ad87f82a075de03a3eb89b76936347eeab04b1cc482a95a584cc223400",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
 +    "tests/numeric_fields_2d442d.rs": "6cafc2b401669b735c15322284ff11f3d5ca82d537a01fd368494de44193f04e",
 +    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
@@ -173,10 +173,10 @@ index 0000000..614c426
 +exit "$status"
 diff --git a/tests/decimal_cases_0a499e/edges.rs b/tests/decimal_cases_0a499e/edges.rs
 new file mode 100644
-index 0000000..6760b38
+index 0000000..649dff5
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/edges.rs
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,793 @@
 +// Further cases called from the tests named beside each function.
 +use serde_json::{json, Value as Json};
 +use tantivy::aggregation::agg_req::Aggregations;
@@ -294,6 +294,12 @@ index 0000000..6760b38
 +            "{missing}"
 +        );
 +    }
++    // Trailing zeros never count towards the 38 digits.
++    let long = ::std::format!("-2.{}", "0".repeat(40));
++    ::std::assert_eq!(
++        stats(&ok(&s, req(&long))["s"]),
++        json!([4, "8.00", "-2.00", "6.00", "2.00"])
++    );
 +    let nested = ok(
 +        &s,
 +        json!({"t":{"terms":{"field":"cat","order":{"_key":"asc"}},"aggs":req("-2")}}),
@@ -383,6 +389,14 @@ index 0000000..6760b38
 +    ::std::assert_eq!(
 +        keys_and_counts(&ok(&empty, padded)["r"]),
 +        json!([["low", 0], ["high", 0]])
++    );
++    let zeros = "0".repeat(40);
++    let (from, to) = (::std::format!("1.{zeros}"), ::std::format!("3.{zeros}"));
++    let long = json!({"r":{"decimal_range":{"field":"d","ranges":[
++        {"key":"low","from":from,"to":to}]}}});
++    ::std::assert_eq!(
++        keys_and_counts(&ok(&shop(), long)["r"]),
++        json!([["low", 1]])
 +    );
 +    // A value above a narrow band still falls in an earlier, wider band.
 +    let nested = index(&[json!({"d":"5.00"}), json!({"d":"1.50"})]);
@@ -929,27 +943,31 @@ index 0000000..6760b38
 +        );
 +        ::std::assert_eq!(leading_keys(&totals["t"]), expected, "sum {direction}");
 +    }
-+    // A category without any price ranks below every priced one, as with `stats`.
++    // As with `stats`, a category without any price has the lowest min, max and avg (last in
++    // desc, first in asc) and a sum of zero.
 +    let gaps = index(&[
 +        json!({"cat":"a","d":["1.00"]}),
 +        json!({"cat":"b","d":["-2.00"]}),
 +        json!({"cat":"n"}),
 +    ]);
-+    for metric in ["s.max", "s.min"] {
-+        let out = ok(
-+            &gaps,
-+            json!({"t":{"terms":{"field":"cat","order":{(metric):"desc"}},
-+                "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
-+        );
-+        ::std::assert_eq!(leading_keys(&out["t"]), ["a", "b", "n"], "{metric}");
-+    }
-+    for (metric, expected) in [("s.avg", ["a", "b", "n"]), ("s.sum", ["a", "n", "b"])] {
-+        let out = ok(
-+            &gaps,
-+            json!({"t":{"terms":{"field":"cat","order":{(metric):"desc"}},
-+                "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
-+        );
-+        ::std::assert_eq!(leading_keys(&out["t"]), expected, "{metric}");
++    for (metric, best_first) in [
++        ("s.max", ["a", "b", "n"]),
++        ("s.min", ["a", "b", "n"]),
++        ("s.avg", ["a", "b", "n"]),
++        ("s.sum", ["a", "n", "b"]),
++    ] {
++        for direction in ["desc", "asc"] {
++            let mut expected = best_first;
++            if direction == "asc" {
++                expected.reverse();
++            }
++            let out = ok(
++                &gaps,
++                json!({"t":{"terms":{"field":"cat","order":{(metric):direction}},
++                    "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++            );
++            ::std::assert_eq!(leading_keys(&out["t"]), expected, "{metric} {direction}");
++        }
 +    }
 +}
 diff --git a/tests/decimal_cases_0a499e/facets.rs b/tests/decimal_cases_0a499e/facets.rs
@@ -1398,10 +1416,10 @@ index 0000000..6159ee4
 +}
 diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
 new file mode 100644
-index 0000000..eb9686e
+index 0000000..4cb84f9
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/main.rs
-@@ -0,0 +1,993 @@
+@@ -0,0 +1,1000 @@
 +mod edges;
 +mod facets;
 +mod paging;
@@ -1478,6 +1496,10 @@ index 0000000..eb9686e
 +        ::std::assert!(!loaded.unwrap_or(false));
 +    }
 +    let doc = parse_doc(&schema, json!({"price":"1.1"}));
++    ::std::assert_eq!(as_json(&schema, &doc), json!({"price":["1.10"]}));
++    // Trailing zeros never count towards the 38 digits.
++    let long = ::std::format!("1.1{}", "0".repeat(40));
++    let doc = parse_doc(&schema, json!({ "price": long }));
 +    ::std::assert_eq!(as_json(&schema, &doc), json!({"price":["1.10"]}));
 +    record_completion("schema_roundtrips_type_and_independent_flags");
 +}
@@ -1609,16 +1631,6 @@ index 0000000..eb9686e
 +        let doc = json!({"price":input});
 +        ::std::assert!(
 +            TantivyDocument::parse_json(&prices(), &doc.to_string()).is_err(),
-+            "{doc}"
-+        );
-+    }
-+    let mut b = Schema::builder();
-+    b.add_decimal_field("price", 2, FAST | STORED | tantivy::schema::COERCE);
-+    let coerced = b.build();
-+    for input in [json!(2), json!(1.25)] {
-+        let doc = json!({"price":input});
-+        ::std::assert!(
-+            TantivyDocument::parse_json(&coerced, &doc.to_string()).is_err(),
 +            "{doc}"
 +        );
 +    }
@@ -1754,6 +1766,13 @@ index 0000000..eb9686e
 +            &[2, 3, 5, 7, 8, 10],
 +        );
 +        check(&s, &::std::format!("{field}: IN [0 {CENT}]"), &[5, 8]);
++        let zeros = "0".repeat(40);
++        check(&s, &::std::format!("{field}:{CENT}{zeros}"), &[8]);
++        check(
++            &s,
++            &::std::format!("{field}: IN [2.5{zeros} {CENT}{zeros}]"),
++            &[3, 7, 8],
++        );
 +        let term = cents(&s, field, "-10.000");
 +        ::std::assert_eq!(s.doc_freq(&term).unwrap(), 2);
 +        let q = TermQuery::new(term, IndexRecordOption::Basic);
@@ -1804,6 +1823,12 @@ index 0000000..eb9686e
 +        check(&s, &::std::format!("{field}:[* TO {MIN}}}"), &[]);
 +        check(&s, &::std::format!("{field}:{{{MAX} TO *]"), &[]);
 +        check(&s, &::std::format!("{field}:[{CENT} TO {NEXT}}}"), &[8]);
++        let zeros = "0".repeat(40);
++        check(
++            &s,
++            &::std::format!("{field}:[{CENT}{zeros} TO {NEXT}{zeros}}}"),
++            &[8],
++        );
 +        let query = RangeQuery::new(
 +            Excluded(cents(&s, field, CENT)),
 +            Included(cents(&s, field, NEXT)),
@@ -2660,10 +2685,10 @@ index 0000000..1347c04
 +}
 diff --git a/tests/decimal_cases_0a499e/reports.rs b/tests/decimal_cases_0a499e/reports.rs
 new file mode 100644
-index 0000000..81133ff
+index 0000000..39e63a6
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/reports.rs
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,882 @@
 +use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
 +use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard};
 +
@@ -2907,6 +2932,21 @@ index 0000000..81133ff
 +            ])
 +        );
 +    }
++    // Trailing zeros never count towards the 38 digits.
++    let zeros = "0".repeat(40);
++    let interval = ::std::format!("0.5{zeros}");
++    let offset = ::std::format!("-0.15{zeros}");
++    let params = json!({"field":"amount","interval":interval,"offset":offset});
++    ::std::assert_eq!(
++        histogram(&s, params),
++        json!([
++            ["-1.65", 1],
++            ["-1.15", 2],
++            ["-0.65", 2],
++            ["-0.15", 2],
++            ["0.35", 1]
++        ])
++    );
 +    let s = rows(2, &[&[CENT, NEXT]], false);
 +    let params = json!({"field":"amount","interval":"0.01"});
 +    ::std::assert_eq!(histogram(&s, params), json!([[CENT, 1], [NEXT, 1]]));
