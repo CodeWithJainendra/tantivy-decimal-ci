@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..bb597b4
+index 0000000..48647f2
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -56,9 +56,9 @@ index 0000000..bb597b4
 +    ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
 +
 +digests = {
-+    "tests/decimal_cases_0a499e/edges.rs": "6244d7f31da529a8e8550e4bb4be6c84a49e28ad3c26f7e1712c3bdef9b6230b",
++    "tests/decimal_cases_0a499e/edges.rs": "1f1e7209482d2532c0e16f8845fb0f0469a4d4984f8427fed5d1b83b51997321",
 +    "tests/decimal_cases_0a499e/facets.rs": "07e98ec0eeaa14a4dd2440cf6bdaf493fbea2db6005b9fd2cbff650ba00674ee",
-+    "tests/decimal_cases_0a499e/main.rs": "52b7600f045d7e3cbcdf39360de8385be763cfe22450f03ac36ae8b875020604",
++    "tests/decimal_cases_0a499e/main.rs": "feac2fe2832d18999f1998b32b748c5ce2c459e65c0c92629d2da4281354cb74",
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
 +    "tests/decimal_cases_0a499e/reports.rs": "9f080272c40869c139313891a8de7827c91c5648e5b133083cda3963bbc75538",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
@@ -173,10 +173,10 @@ index 0000000..bb597b4
 +exit "$status"
 diff --git a/tests/decimal_cases_0a499e/edges.rs b/tests/decimal_cases_0a499e/edges.rs
 new file mode 100644
-index 0000000..6223a7a
+index 0000000..abfccae
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/edges.rs
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,739 @@
 +// Further cases called from the tests named beside each function.
 +use serde_json::{json, Value as Json};
 +use tantivy::aggregation::agg_req::Aggregations;
@@ -483,6 +483,31 @@ index 0000000..6223a7a
 +        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}})
 +    )
 +    .is_err());
++    // A filtered or optional aggregation collector behaves the same way.
++    let aggregation = |req: Json| {
++        let aggs: Aggregations = serde_json::from_value(req).unwrap();
++        AggregationCollector::from_aggs(aggs, Default::default())
++    };
++    let filtered = |req: Json| {
++        let collector = tantivy::collector::FilterCollector::new(
++            "kind".to_string(),
++            |kind: u64| kind > 0,
++            aggregation(req),
++        );
++        empty.search(&AllQuery, &collector)
++    };
++    let optional = |req: Json| empty.search(&AllQuery, &Some(aggregation(req)));
++    let bad_band = json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}});
++    let stats_req = json!({"s":{"decimal_stats":{"field":"d"}}});
++    let reports = [
++        serde_json::to_value(filtered(stats_req.clone()).unwrap()).unwrap(),
++        serde_json::to_value(optional(stats_req).unwrap().unwrap()).unwrap(),
++    ];
++    for report in reports {
++        ::std::assert_eq!(stats(&report["s"]), json!([0, "0.00", null, null, null]));
++    }
++    ::std::assert!(filtered(bad_band.clone()).is_err());
++    ::std::assert!(optional(bad_band).is_err());
 +    let band = ok(
 +        &empty,
 +        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k"}]},
@@ -491,6 +516,16 @@ index 0000000..6223a7a
 +    ::std::assert_eq!(
 +        stats(&band["r"]["buckets"][0]["s"]),
 +        json!([0, "0.00", null, null, null])
++    );
++    // Statistics of another field below an empty band keep that field's scale.
++    let foreign = ok(
++        &empty,
++        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k"}]},
++            "aggs":{"s":{"decimal_stats":{"field":"e"}}}}}),
++    );
++    ::std::assert_eq!(
++        stats(&foreign["r"]["buckets"][0]["s"]),
++        json!([0, "0.0000", null, null, null])
 +    );
 +    let filtered = ok(
 +        &empty,
@@ -533,6 +568,52 @@ index 0000000..6223a7a
 +        keys_and_counts(&buckets[1]["h"]),
 +        json!([["3.00", 1], ["4.50", 0], ["6.00", 1]])
 +    );
++    // One document in two overlapping parents counts once in each parent's child buckets,
++    // and child statistics on another field keep that field's scale, gaps included.
++    let both = index(&[json!({"cat":"a","d":["1","3","1.00"],"e":["2.5"]})]);
++    let per_parent = json!({"g":{
++        "decimal_range":{"field":"d","ranges":[{"key":"a"},{"key":"b","from":"0"}]},
++        "aggs":{
++            "r":{"decimal_range":{"field":"d","ranges":[{"key":"all"},{"key":"none","from":"7"}]},
++                "aggs":{"s":{"decimal_stats":{"field":"e"}}}},
++            "h":{"decimal_histogram":{"field":"d","interval":"1"},
++                "aggs":{"s":{"decimal_stats":{"field":"e"}}}},
++            "c":{"composite":{"size":10,"sources":[{"v":{"terms":{"field":"d"}}}]}}}}});
++    let once = json!([1, "2.5000", "2.5000", "2.5000", "2.5000"]);
++    let none = json!([0, "0.0000", null, null, null]);
++    for out in [
++        ok(&both, per_parent.clone()),
++        merged(&[&both], per_parent, false),
++    ] {
++        ::std::assert_eq!(keys_and_counts(&out["g"]), json!([["a", 1], ["b", 1]]));
++        for parent in out["g"]["buckets"].as_array().unwrap() {
++            let with_stats = |name: &str| -> Json {
++                let buckets = parent[name]["buckets"].as_array().unwrap();
++                Json::Array(
++                    buckets
++                        .iter()
++                        .map(|b| json!([b["key"], b["doc_count"], stats(&b["s"])]))
++                        .collect(),
++                )
++            };
++            let key = &parent["key"];
++            ::std::assert_eq!(
++                with_stats("r"),
++                json!([["all", 1, once], ["none", 0, none]]),
++                "{key}"
++            );
++            ::std::assert_eq!(
++                with_stats("h"),
++                json!([["1.00", 1, once], ["2.00", 0, none], ["3.00", 1, once]]),
++                "{key}"
++            );
++            ::std::assert_eq!(
++                keys_and_counts(&parent["c"]),
++                json!([[{"v":"1.00"}, 1], [{"v":"3.00"}, 1]]),
++                "{key}"
++            );
++        }
++    }
 +    let far = index(&[
 +        json!({"d":["-1000000000.00"]}),
 +        json!({"d":["1000000000.00"]}),
@@ -1281,10 +1362,10 @@ index 0000000..6159ee4
 +}
 diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
 new file mode 100644
-index 0000000..b4e955c
+index 0000000..2959433
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/main.rs
-@@ -0,0 +1,909 @@
+@@ -0,0 +1,943 @@
 +mod edges;
 +mod facets;
 +mod paging;
@@ -1353,6 +1434,12 @@ index 0000000..b4e955c
 +        ::std::assert_eq!(field.is_indexed(), indexed, "{name}");
 +        ::std::assert_eq!(field.is_fast(), fast, "{name}");
 +        ::std::assert_eq!(field.stored, stored, "{name}");
++    }
++    // A stored schema cannot bring in a scale outside 0..=38 either.
++    let wide = encoded.replace("\"scale\":2", "\"scale\":39");
++    if wide != encoded {
++        let loaded = ::std::panic::catch_unwind(|| serde_json::from_str::<Schema>(&wide).is_ok());
++        ::std::assert!(!loaded.unwrap_or(false));
 +    }
 +    let doc = parse_doc(&schema, json!({"price":"1.1"}));
 +    ::std::assert_eq!(as_json(&schema, &doc), json!({"price":["1.10"]}));
@@ -2045,6 +2132,34 @@ index 0000000..b4e955c
 +    let fast = s.segment_reader(0).fast_fields();
 +    let prices = fast.decimal("price").unwrap();
 +    ::std::assert_eq!(prices.values_for_doc(0).collect::<Vec<_>>(), [200]);
++
++    // A writer that adds documents synchronously keeps no part of a refused one, even when
++    // the wrong scale is on a stored-only field.
++    let mut b = Schema::builder();
++    let tag = b.add_u64_field("tag", FAST);
++    let archived = b.add_decimal_field("archived", 2, STORED);
++    let mut w = Index::builder()
++        .schema(b.build())
++        .single_segment_index_writer(tantivy::directory::RamDirectory::create(), 15_000_000)
++        .unwrap();
++    let mut refused = TantivyDocument::default();
++    refused.add_u64(tag, 41);
++    refused.add_decimal(archived, Decimal::parse("1.100", 3).unwrap());
++    ::std::assert!(w.add_document(refused).is_err());
++    let mut kept = TantivyDocument::default();
++    kept.add_u64(tag, 42);
++    kept.add_decimal(archived, Decimal::parse("2.00", 2).unwrap());
++    w.add_document(kept).unwrap();
++    let s = searcher(&w.finalize().unwrap());
++    ::std::assert_eq!(s.num_docs(), 1);
++    let tags = s.segment_reader(0).fast_fields().u64("tag").unwrap();
++    ::std::assert_eq!(tags.values_for_doc(0).collect::<Vec<_>>(), [42]);
++    let stored: TantivyDocument = s.doc(DocAddress::new(0, 0)).unwrap();
++    let stored: Vec<String> = stored
++        .get_all(archived)
++        .map(|value| value.as_decimal().unwrap().to_string())
++        .collect();
++    ::std::assert_eq!(stored, ["2.00"]);
 +}
 +
 +fn check_typed_queries() {

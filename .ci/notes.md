@@ -77,3 +77,11 @@ Changes since v28m, from the v28m CI round:
 - Left as residual risk from the v28m round: TQ F3/F4 relaxations (skeptics split, low risk); SolQ P1 terms by avg
   with a max beside it at +4-5 % in one build (layout-dependent, other terms rows flat, control 1.00).
 - Scope: Test Quality full; Solution Quality limited to the segment_writer change and a re-check of its v28m items.
+
+## Round v28o (supersedes v28n; this is the bundle to review)
+
+- solution.patch is byte-identical to v28n (c1d899ea). Solution Quality returned GO on v28n.
+- test.patch 66aa25cc: the Test Quality v28n candidate edit (`candidate-tests.diff`) applied unchanged, covering F1 (one document in two overlapping parents with range/histogram/composite children), F2 (histogram mid-chain under range with stats), F3 (empty-band stats on a field of another scale), F5 (FilterCollector and Option on an empty index), F6 (refused document on SingleSegmentIndexWriter), F7 (schema JSON with scale 39). test.sh digests for edges.rs and main.rs updated.
+- Gold 50/50 three times on x86_64; nightly fmt clean.
+- F4 was dropped on purpose (base ignores mismatched cursor types). The two optional Direction A soft spots (main.rs empty-index TermQuery, duplicate ip_addr check) are left unchanged.
+- Please re-check that the six gaps are closed and look for anything outside the five angles of the last round.
