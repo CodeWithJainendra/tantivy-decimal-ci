@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..48647f2
+index 0000000..614c426
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -56,11 +56,11 @@ index 0000000..48647f2
 +    ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
 +
 +digests = {
-+    "tests/decimal_cases_0a499e/edges.rs": "1f1e7209482d2532c0e16f8845fb0f0469a4d4984f8427fed5d1b83b51997321",
++    "tests/decimal_cases_0a499e/edges.rs": "4e009402b38cc01f131988465cb8d9d21fc1eb8d02975e799a67cf4746ba4c66",
 +    "tests/decimal_cases_0a499e/facets.rs": "07e98ec0eeaa14a4dd2440cf6bdaf493fbea2db6005b9fd2cbff650ba00674ee",
-+    "tests/decimal_cases_0a499e/main.rs": "feac2fe2832d18999f1998b32b748c5ce2c459e65c0c92629d2da4281354cb74",
++    "tests/decimal_cases_0a499e/main.rs": "7da7c5693b93d7f6cdb77902a3269db2ad1f98013e1b797bee891c03e18780c6",
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
-+    "tests/decimal_cases_0a499e/reports.rs": "9f080272c40869c139313891a8de7827c91c5648e5b133083cda3963bbc75538",
++    "tests/decimal_cases_0a499e/reports.rs": "7b06872a8130e7d2c39583ac2a588e0c753d1ad76c1fde87af940a53f570d883",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
 +    "tests/numeric_fields_2d442d.rs": "6cafc2b401669b735c15322284ff11f3d5ca82d537a01fd368494de44193f04e",
 +    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
@@ -173,10 +173,10 @@ index 0000000..48647f2
 +exit "$status"
 diff --git a/tests/decimal_cases_0a499e/edges.rs b/tests/decimal_cases_0a499e/edges.rs
 new file mode 100644
-index 0000000..abfccae
+index 0000000..6760b38
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/edges.rs
-@@ -0,0 +1,739 @@
+@@ -0,0 +1,775 @@
 +// Further cases called from the tests named beside each function.
 +use serde_json::{json, Value as Json};
 +use tantivy::aggregation::agg_req::Aggregations;
@@ -384,6 +384,16 @@ index 0000000..abfccae
 +        keys_and_counts(&ok(&empty, padded)["r"]),
 +        json!([["low", 0], ["high", 0]])
 +    );
++    // A value above a narrow band still falls in an earlier, wider band.
++    let nested = index(&[json!({"d":"5.00"}), json!({"d":"1.50"})]);
++    let bands = json!({"r":{"decimal_range":{"field":"d","ranges":[
++        {"key":"all","from":"0"},{"key":"cheap","from":"1","to":"2"},{"key":"x","from":"3","to":"4"}]}}});
++    for out in [ok(&nested, bands.clone()), merged(&[&nested], bands, false)] {
++        ::std::assert_eq!(
++            keys_and_counts(&out["r"]),
++            json!([["all", 2], ["cheap", 1], ["x", 0]])
++        );
++    }
 +    // Populated indexes reject these
 +    // (reports::histogram_rejects_nonpositive_or_inexact_parameters). With no segment an
 +    // implementation may reject them or return no buckets.
@@ -417,18 +427,36 @@ index 0000000..abfccae
 +            "after":{"p":"decimal:2.001"},"sources":[{"p":{"terms":{"field":"d"}}}]}}}}}),
 +    );
 +    ::std::assert_eq!(ok(&empty, page(true, "null:"))["c"]["buckets"], json!([]));
-+    let shard = |req: Json| {
-+        let aggs: Aggregations = serde_json::from_value(req).unwrap();
-+        empty.search(
-+            &AllQuery,
-+            &DistributedAggregationCollector::from_aggs(aggs, Default::default()),
-+        )
++    for parent in [
++        json!({"filter":"*"}),
++        json!({"decimal_range":{"field":"d","ranges":[{"key":"all"}]}}),
++        json!({"histogram":{"field":"kind","interval":1}}),
++        json!({"decimal_histogram":{"field":"d","interval":"1"}}),
++    ] {
++        for child in [
++            json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}}),
++            json!({"c":{"composite":{"size":1,"after":{"p":"decimal:2.001"},
++                "sources":[{"p":{"terms":{"field":"d"}}}]}}}),
++        ] {
++            let mut req = json!({"p": parent.clone()});
++            req["p"]["aggs"] = child;
++            rejected(&empty, req);
++        }
++    }
++    // A request may be refused while it is decoded or when it runs.
++    let shard_rejects = |req: Json| match serde_json::from_value::<Aggregations>(req) {
++        Err(_) => true,
++        Ok(aggs) => empty
++            .search(
++                &AllQuery,
++                &DistributedAggregationCollector::from_aggs(aggs, Default::default()),
++            )
++            .is_err(),
 +    };
-+    ::std::assert!(shard(
++    ::std::assert!(shard_rejects(
 +        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}})
-+    )
-+    .is_err());
-+    ::std::assert!(shard(page(false, "null:")).is_err());
++    ));
++    ::std::assert!(shard_rejects(page(false, "null:")));
 +    // A term with no matching document still reports its prices at the field scale.
 +    let zero = ok(
 +        &shop(),
@@ -915,6 +943,14 @@ index 0000000..abfccae
 +        );
 +        ::std::assert_eq!(leading_keys(&out["t"]), ["a", "b", "n"], "{metric}");
 +    }
++    for (metric, expected) in [("s.avg", ["a", "b", "n"]), ("s.sum", ["a", "n", "b"])] {
++        let out = ok(
++            &gaps,
++            json!({"t":{"terms":{"field":"cat","order":{(metric):"desc"}},
++                "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++        );
++        ::std::assert_eq!(leading_keys(&out["t"]), expected, "{metric}");
++    }
 +}
 diff --git a/tests/decimal_cases_0a499e/facets.rs b/tests/decimal_cases_0a499e/facets.rs
 new file mode 100644
@@ -1362,10 +1398,10 @@ index 0000000..6159ee4
 +}
 diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
 new file mode 100644
-index 0000000..2959433
+index 0000000..eb9686e
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/main.rs
-@@ -0,0 +1,943 @@
+@@ -0,0 +1,993 @@
 +mod edges;
 +mod facets;
 +mod paging;
@@ -1450,6 +1486,7 @@ index 0000000..2959433
 +fn parse_and_display_preserve_the_declared_scale() {
 +    let padded = ::std::format!("{MAX}0");
 +    let zeros = ::std::format!("-1.10{}", "0".repeat(60));
++    let leading = ::std::format!("0{MAX}");
 +    for (raw, scale, units, expected) in [
 +        ("-000.0000", 2, 0, "0.00"),
 +        ("0012", 3, 12000, "12.000"),
@@ -1461,6 +1498,7 @@ index 0000000..2959433
 +        (MIN, 2, -LIMIT, MIN),
 +        (MAX, 2, LIMIT, MAX),
 +        (padded.as_str(), 2, LIMIT, MAX),
++        (leading.as_str(), 2, LIMIT, MAX),
 +        (zeros.as_str(), 2, -110, "-1.10"),
 +        (CENT, 2, WIDE, CENT),
 +        (NEXT, 2, WIDE + 1, NEXT),
@@ -1571,6 +1609,16 @@ index 0000000..2959433
 +        let doc = json!({"price":input});
 +        ::std::assert!(
 +            TantivyDocument::parse_json(&prices(), &doc.to_string()).is_err(),
++            "{doc}"
++        );
++    }
++    let mut b = Schema::builder();
++    b.add_decimal_field("price", 2, FAST | STORED | tantivy::schema::COERCE);
++    let coerced = b.build();
++    for input in [json!(2), json!(1.25)] {
++        let doc = json!({"price":input});
++        ::std::assert!(
++            TantivyDocument::parse_json(&coerced, &doc.to_string()).is_err(),
 +            "{doc}"
 +        );
 +    }
@@ -1802,7 +1850,6 @@ index 0000000..2959433
 +    for segment in s.segment_readers() {
 +        let fast = segment.fast_fields();
 +        ::std::assert!(fast.decimal("post").is_err());
-+        ::std::assert!(fast.ip_addr("price").is_err());
 +    }
 +    // Reports that read every fast column include the decimal ones.
 +    ::std::assert!(s.space_usage().unwrap().total().get_bytes() > 0);
@@ -2119,6 +2166,14 @@ index 0000000..2959433
 +        FastFieldsWriter::from_schema_and_tokenizer_manager(&schema, TokenizerManager::new())
 +            .unwrap();
 +    ::std::assert!(fields.add_document(&listed).is_err());
++    fields.add_document(&good.clone()).unwrap();
++    let mut bytes = Vec::new();
++    fields.serialize(&mut bytes, None).unwrap();
++    let reader = tantivy::columnar::ColumnarReader::open(bytes).unwrap();
++    ::std::assert_eq!(reader.num_docs(), 1);
++    let tags = reader.read_columns("tag").unwrap();
++    let tag_values = tags[0].open_u64_lenient().unwrap().unwrap();
++    ::std::assert_eq!(tag_values.values_for_doc(0).collect::<Vec<_>>(), [42]);
 +
 +    // The asynchronous index writer may defer rejection until commit.
 +    let index = Index::create_in_ram(schema);
@@ -2160,6 +2215,37 @@ index 0000000..2959433
 +        .map(|value| value.as_decimal().unwrap().to_string())
 +        .collect();
 +    ::std::assert_eq!(stored, ["2.00"]);
++
++    // The same holds when the wrong scale is on a fast (or indexed and fast) decimal field.
++    for indexed in [false, true] {
++        let mut b = Schema::builder();
++        let tag = b.add_u64_field("tag", FAST);
++        let price = if indexed {
++            b.add_decimal_field("price", 2, INDEXED | FAST | STORED)
++        } else {
++            b.add_decimal_field("price", 2, FAST)
++        };
++        let mut w = Index::builder()
++            .schema(b.build())
++            .single_segment_index_writer(tantivy::directory::RamDirectory::create(), 15_000_000)
++            .unwrap();
++        let mut refused = TantivyDocument::default();
++        refused.add_u64(tag, 41);
++        refused.add_decimal(price, Decimal::parse("1.00", 2).unwrap());
++        refused.add_decimal(price, Decimal::parse("1.100", 3).unwrap());
++        ::std::assert!(w.add_document(refused).is_err());
++        let mut kept = TantivyDocument::default();
++        kept.add_u64(tag, 42);
++        kept.add_decimal(price, Decimal::parse("2.00", 2).unwrap());
++        w.add_document(kept).unwrap();
++        let s = searcher(&w.finalize().unwrap());
++        ::std::assert_eq!(s.num_docs(), 1);
++        let fast = s.segment_reader(0).fast_fields();
++        let tags = fast.u64("tag").unwrap();
++        ::std::assert_eq!(tags.values_for_doc(0).collect::<Vec<_>>(), [42]);
++        let prices = fast.decimal("price").unwrap();
++        ::std::assert_eq!(prices.values_for_doc(0).collect::<Vec<_>>(), [200]);
++    }
 +}
 +
 +fn check_typed_queries() {
@@ -2574,10 +2660,10 @@ index 0000000..1347c04
 +}
 diff --git a/tests/decimal_cases_0a499e/reports.rs b/tests/decimal_cases_0a499e/reports.rs
 new file mode 100644
-index 0000000..a24347f
+index 0000000..81133ff
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/reports.rs
-@@ -0,0 +1,852 @@
+@@ -0,0 +1,867 @@
 +use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
 +use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard};
 +
@@ -2716,6 +2802,20 @@ index 0000000..a24347f
 +        for result in [aggregate(s, &req, &AllQuery), distributed(&req, &[s])] {
 +            ::std::assert_eq!(summary(&result["s"]), json!([4, sum, price, price, price]));
 +        }
++    }
++    let near = "999999999999999999999999999999999999.98";
++    let near_total = "3999999999999999999999999999999999999.95";
++    let rounded = rows(2, &[&[MAX, MAX, MAX, near]], false);
++    let first = rows(2, &[&[MAX, MAX]], false);
++    let second = rows(2, &[&[MAX, near]], false);
++    for result in [
++        aggregate(&rounded, &req, &AllQuery),
++        distributed(&req, &[&first, &second]),
++    ] {
++        ::std::assert_eq!(
++            summary(&result["s"]),
++            json!([4, near_total, near, MAX, MAX])
++        );
 +    }
 +    let result = distributed(&req, &[&pos, &change, &neg]);
 +    ::std::assert_eq!(summary(&result["s"]), json!([9, "0.06", MIN, MAX, "0.01"]));
@@ -3063,6 +3163,7 @@ index 0000000..a24347f
 +            aggregate(&data, &grid, &AllQuery),
 +            distributed(&grid, &[&empty, &data]),
 +        ] {
++            ::std::assert_eq!(out["h"]["buckets"][0]["key"], json!(low));
 +            let gap = &out["h"]["buckets"][1];
 +            ::std::assert_eq!(gap["key"], zero);
 +            ::std::assert_eq!(gap["doc_count"], 0);

@@ -85,3 +85,10 @@ Changes since v28m, from the v28m CI round:
 - Gold 50/50 three times on x86_64; nightly fmt clean.
 - F4 was dropped on purpose (base ignores mismatched cursor types). The two optional Direction A soft spots (main.rs empty-index TermQuery, duplicate ip_addr check) are left unchanged.
 - Please re-check that the six gaps are closed and look for anything outside the five angles of the last round.
+
+## Round v28p (supersedes v28o; this is the bundle to review)
+
+- solution.patch still byte-identical to v28n (c1d899ea); Solution Quality GO on it.
+- The Test Quality v28o candidate edit applied unchanged (edges.rs, main.rs, reports.rs; test.sh digests updated). It covers S-A1 (decode-time refusal accepted), A1 (ip_addr pin removed), B1-1, S-B1, EMPTYCHILD, R2-1, LZ, B2-1, EMPTY-ORDER, COERCE, B2-2. TIE left out on purpose (base behaviour, skeptics split).
+- Gold 50/50 three times on x86_64, nightly fmt clean, all test.sh digests verified.
+- Please confirm the twelve v28o items are closed, re-check the new assertions for fairness against the description, and rank anything new by paid risk. Rounds have been finding only low or low-medium items in rarely used APIs; say plainly whether a paid run would likely fail on what remains.
