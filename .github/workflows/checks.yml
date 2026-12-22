@@ -1,0 +1,107 @@
+name: checks
+
+# Deterministic checks of the bundle in .ci/bundle. Runs only on a push to main or by hand,
+# never for pull requests, and only on GitHub-hosted runners.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTDOCFLAGS: --check-cfg=cfg(target_os,values("qnx"))
+  TOOLCHAIN: "1.95.0"
+
+jobs:
+  docker:
+    name: test.sh in Docker (${{ matrix.cfg }}, uid ${{ matrix.user }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        cfg: [sol, nosol]
+        user: ["0", "1000"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the task image from the base tree only
+        run: |
+          ctx=$(mktemp -d)
+          git archive HEAD | tar -x -C "$ctx"
+          rm -rf "$ctx/.ci" "$ctx/.github"
+          (cd "$ctx" && git init -q && git add -A && git -c user.email=ci@localhost -c user.name=ci commit -qm base)
+          docker build -f .ci/bundle/Dockerfile -t task:base "$ctx"
+      - name: Run test.sh base and new, offline
+        run: |
+          mkdir -p out && chmod 777 out
+          docker run --rm --network none \
+            -e U=${{ matrix.user }} -e CFG=${{ matrix.cfg }} \
+            -v "$PWD/.ci/bundle:/in:ro" -v "$PWD/.ci/job.sh:/job.sh:ro" -v "$PWD/out:/out" \
+            task:base bash /job.sh
+      - name: Judge the JUnit reports
+        run: python3 .ci/judge_junit.py out ${{ matrix.cfg }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-${{ matrix.cfg }}-${{ matrix.user }}
+          path: out/
+          retention-days: 3
+
+  lib:
+    name: lib suite, clippy, nightly fmt, task tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchains
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal -c clippy
+          rustup toolchain install nightly --profile minimal -c rustfmt
+      - name: Apply the bundle
+        run: git apply .ci/bundle/test.patch && git apply .ci/bundle/solution.patch
+      - name: Nightly rustfmt (as the repo's own CI)
+        run: cargo +nightly fmt --all --check
+      - name: Task tests
+        run: cargo +"$TOOLCHAIN" test -p tantivy --test decimal_cases_0a499e --test numeric_fields_2d442d -- --test-threads=4
+      - name: Library suite
+        run: cargo +"$TOOLCHAIN" test -p tantivy --lib -- --test-threads=4
+      - name: Clippy on tests
+        run: cargo +"$TOOLCHAIN" clippy -p tantivy --tests 2>&1 | tee clippy.log; ! grep -E "^(warning|error)" clippy.log | grep -vE "qnx|generated [0-9]+ warning"
+
+  variants:
+    name: variant ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [good, count-only, f64-keys, m1-range-empty, m2-hist-empty, m3-hist-parent, m4-composite-multi,
+               m5-terms-key-only, m6-multi-f64, m7-wide-equal, m8-key-cutoff, m9-terms-f64, merge-none,
+               n1-sparse-limit, n2-filter-empty, v28-missing-ignored, v28-missing-unchecked]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$TOOLCHAIN" --profile minimal
+      - name: Apply the bundle and the variant
+        run: |
+          git apply .ci/bundle/test.patch && git apply .ci/bundle/solution.patch
+          if [ "${{ matrix.name }}" != good ]; then python3 .ci/variants/${{ matrix.name }}.py; fi
+      - name: Task tests (a wrong variant must fail; good and m2-hist-empty must pass)
+        run: |
+          set +e
+          cargo +"$TOOLCHAIN" test -p tantivy --test decimal_cases_0a499e -- --test-threads=4 2>&1 | tee run.log
+          rc=${PIPESTATUS[0]}
+          grep -E "\.\.\. FAILED|test result" run.log
+          case "${{ matrix.name }}" in
+            good|m2-hist-empty) [ "$rc" = 0 ] || { echo "::error::expected to pass"; exit 1; } ;;
+            *) [ "$rc" != 0 ] || { echo "::error::wrong variant passed every task test"; exit 1; } ;;
+          esac

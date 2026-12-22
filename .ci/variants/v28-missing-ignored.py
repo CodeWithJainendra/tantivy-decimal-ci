@@ -1,0 +1,1 @@
+p='src/aggregation/agg_data.rs'; s=open(p).read(); a='missing: stats_req.missing_at(scale)?,'; assert s.count(a)==1; open(p,'w').write(s.replace(a,'missing: { let _ = stats_req.missing_at(scale); None },'))

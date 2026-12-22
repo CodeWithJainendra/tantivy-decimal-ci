@@ -1,0 +1,7 @@
+{
+  "title": "Index and search fixed-scale decimal prices in Tantivy",
+  "language": "rust",
+  "category": "feature_request",
+  "githubRepoUrl": "https://github.com/quickwit-oss/tantivy",
+  "githubCommitHash": "8909d7283288dceb397bbbd10aae746b77529c16"
+}

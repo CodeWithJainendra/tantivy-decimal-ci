@@ -1,0 +1,3368 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..56a74dc
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,167 @@
++#!/usr/bin/env bash
++# Base runs pass-to-pass tests, including the new numeric compatibility tests
++# and existing dictionary tests. New runs the decimal field integration tests.
++set -euo pipefail
++
++mode=
++report=
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        base|new) mode="$1"; shift ;;
++        --output_path) report="${2:?Expected report path}"; shift 2 ;;
++        *) printf 'Unknown argument %s\n' "$1" >&2; exit 2 ;;
++    esac
++done
++[ -n "$mode" ] && [ -n "$report" ] || { printf 'Usage: %s base|new --output_path report.xml\n' "$0" >&2; exit 2; }
++case "$report" in /*) ;; *) report="$PWD/$report" ;; esac
++cd "$(dirname "$0")"
++root="$PWD"
++
++if [ -n "${CARGO_HOME:-}" ]; then export PATH="$CARGO_HOME/bin:$PATH"; fi
++export CARGO_NET_OFFLINE=true
++export CARGO_INCREMENTAL=0
++export CARGO_PROFILE_TEST_DEBUG=0
++cache="${CARGO_TARGET_DIR:-$root/target}"
++case "$cache" in /*) ;; *) cache="$root/$cache" ;; esac
++workdir=$(mktemp -d "${TMPDIR:-/tmp}/tantivy-decimal.XXXXXXXX")
++workdir=$(cd "$workdir" && pwd -P)
++trap 'rm -rf "$workdir"' EXIT
++mkdir -p "$(dirname "$report")"
++junit="$workdir/junit.xml"
++export CARGO_TARGET_DIR="$workdir/target"
++
++# Produce a failing infrastructure case on any early exit. Only a complete,
++# checked nextest report replaces it.
++verify() {
++    python3 - "$root" "$mode" "$report" "$junit" "$@" <<'PY'
++import hashlib
++import re
++import sys
++import xml.etree.ElementTree as ET
++from pathlib import Path
++
++root, mode, output, junit, phase, *args = sys.argv[1:]
++root, output, junit = map(Path, (root, output, junit))
++if phase == "before":
++    suites = ET.Element("testsuites", tests="1", failures="1", errors="0")
++    suite = ET.SubElement(suites, "testsuite", name="runner", tests="1", failures="1")
++    case = ET.SubElement(suite, "testcase", name="build_and_run", classname="runner")
++    ET.SubElement(case, "failure", message="No verified nextest report. See the test log.")
++    ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
++
++digests = {
++    "tests/decimal_cases_0a499e/edges.rs": "490f802ca007fc3909de65016926581636a369694944dc404b413922071766f0",
++    "tests/decimal_cases_0a499e/facets.rs": "cf3f7767a03ddbe03b5b410525f3fb80e699696f97d86f5ed6eac7603dfbfb1b",
++    "tests/decimal_cases_0a499e/main.rs": "481174efb70c978b14ae281d32c5af6cbaabc97c8f607b6b76af1151ad16ea0e",
++    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
++    "tests/decimal_cases_0a499e/reports.rs": "6dbd225dfa2c4d6c6a797f7a752dcbad76f764a703841e6e55a2bc61635aa65c",
++    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
++    "tests/numeric_fields_2d442d.rs": "6cafc2b401669b735c15322284ff11f3d5ca82d537a01fd368494de44193f04e",
++    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
++}
++for rel, digest in digests.items():
++    path = root / rel
++    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
++        sys.exit(f"Unexpected test content: {rel}")
++if phase == "before":
++    sys.exit(0)
++
++def tests(file, suite):
++    source = (root / file).read_text()
++    return {(suite, name) for name in re.findall(r"#\[test\]\s+fn (\w+)\(", source)}
++
++if mode == "base":
++    expected = tests("sstable/tests/sstable_test.rs", "tantivy-sstable::sstable_test")
++    expected |= tests("tests/numeric_fields_2d442d.rs", "tantivy::numeric_fields_2d442d")
++else:
++    expected = tests("tests/decimal_contract_ccccc4.rs", "tantivy::decimal_contract_ccccc4")
++raw = junit.read_bytes()
++report = ET.fromstring(raw)
++cases = list(report.iter("testcase"))
++ids = {(case.get("classname"), case.get("name")) for case in cases}
++if not expected or ids != expected or len(cases) != len(expected) or report.find(".//skipped") is not None:
++    sys.exit("Missing, repeated, skipped or unexpected tests")
++if mode == "new":
++    wrapper = (root / "tests/decimal_contract_ccccc4.rs").read_text()
++    calls = {name.split("::")[-1]: name for name in re.findall(r'run\("([^"]+)"\)', wrapper)}
++    for case in cases:
++        if case.find("error") is None and case.find("failure") is None:
++            full = calls[case.get("name")]
++            mark = junit.parent / full.replace("::", "_")
++            if mark.is_symlink() or mark.read_text() != full:
++                sys.exit(f"Missing completion for {full}")
++failed = any(c.find("failure") is not None or c.find("error") is not None for c in cases)
++if failed != (int(args[0]) != 0):
++    sys.exit("Inconsistent nextest exit status")
++output.write_bytes(raw)
++PY
++}
++verify before
++cat > "$workdir/nextest.toml" <<TOML
++[profile.decimal_fields]
++fail-fast = false
++
++[profile.decimal_fields.junit]
++path = "$junit"
++store-success-output = false
++store-failure-output = true
++TOML
++
++# Run Cargo outside the checkout so local toolchain and Cargo overrides do
++# not affect the build. Select the workspace explicitly for both entry points.
++cd "$workdir"
++# Copy the image's offline dependencies into this run only. Rebuild every
++# workspace package, including its integration binaries and generated sources.
++if [ -d "$cache/debug" ] && [ -f "$cache/CACHEDIR.TAG" ]; then
++    mkdir -p "$CARGO_TARGET_DIR"
++    cp -Rp "$cache/CACHEDIR.TAG" "$cache/debug" "$CARGO_TARGET_DIR/"
++    cargo clean --offline --manifest-path "$root/Cargo.toml" --target-dir "$CARGO_TARGET_DIR" \
++        -p tantivy -p tantivy-columnar -p tantivy-sstable -p tantivy-stacker \
++        -p tantivy-query-grammar -p tantivy-common -p tantivy-bitpacker \
++        -p tantivy-tokenizer-api -p ownedbytes -p jitexpr
++fi
++nextest=$(command -v cargo-nextest)
++if [ "$mode" = new ]; then
++    export DECIMAL_CLIENT="$workdir"
++    if cargo test --manifest-path "$root/Cargo.toml" --offline -p tantivy --test decimal_cases_0a499e --no-run --message-format=json > "$workdir/build.json" 2>"$workdir/build.log"; then
++        python3 - "$workdir" <<'PY'
++import json
++import pathlib
++import sys
++
++directory = pathlib.Path(sys.argv[1])
++for line in (directory / 'build.json').read_text().splitlines():
++    result = json.loads(line)
++    if result.get('executable') and result.get('target', {}).get('name') == 'decimal_cases_0a499e':
++        (directory / 'executable').write_text(result['executable'])
++        break
++else:
++    raise SystemExit('Missing test executable in Cargo output')
++PY
++    else
++        python3 - "$workdir" <<'PY'
++import json
++import pathlib
++import sys
++
++directory = pathlib.Path(sys.argv[1])
++with (directory / 'build.log').open('a') as log:
++    for line in (directory / 'build.json').read_text().splitlines():
++        result = json.loads(line)
++        if result.get('reason') == 'compiler-message':
++            message = result['message']
++            if message['level'] == 'error':
++                log.write(message.get('rendered') or message['message'])
++PY
++    fi
++    targets=(-p tantivy --test decimal_contract_ccccc4)
++else
++    targets=(-p tantivy -p tantivy-sstable@0.28.0-dev --test sstable_test --test numeric_fields_2d442d)
++fi
++
++status=0
++"$nextest" nextest run --manifest-path "$root/Cargo.toml" --offline --user-config-file none --config-file "$workdir/nextest.toml" \
++    --profile decimal_fields --no-fail-fast "${targets[@]}" > "$workdir/nextest.log" 2>&1 || status=$?
++cat "$workdir/nextest.log"
++verify after "$status"
++exit "$status"
+diff --git a/tests/decimal_cases_0a499e/edges.rs b/tests/decimal_cases_0a499e/edges.rs
+new file mode 100644
+index 0000000..0e89081
+--- /dev/null
++++ b/tests/decimal_cases_0a499e/edges.rs
+@@ -0,0 +1,429 @@
++// Further cases called from the tests named beside each function.
++use serde_json::{json, Value as Json};
++use tantivy::aggregation::agg_req::Aggregations;
++use tantivy::aggregation::intermediate_agg_result::PruneMode;
++use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
++use tantivy::collector::Count;
++use tantivy::merge_policy::NoMergePolicy;
++use tantivy::query::AllQuery;
++use tantivy::schema::{Schema, TantivyDocument, FAST, STRING};
++use tantivy::{Index, IndexWriter, Searcher};
++
++fn index(docs: &[Json]) -> Searcher {
++    let mut builder = Schema::builder();
++    builder.add_text_field("cat", STRING | FAST);
++    builder.add_u64_field("kind", FAST);
++    builder.add_decimal_field("d", 2, FAST);
++    builder.add_decimal_field("e", 4, FAST);
++    let schema = builder.build();
++    let index = Index::create_in_ram(schema.clone());
++    let mut w: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
++    w.set_merge_policy(Box::new(NoMergePolicy));
++    for doc in docs {
++        let doc = TantivyDocument::parse_json(&schema, &doc.to_string()).unwrap();
++        w.add_document(doc).unwrap();
++    }
++    if !docs.is_empty() {
++        w.commit().unwrap();
++    }
++    index.reader().unwrap().searcher()
++}
++
++fn run(s: &Searcher, req: Json) -> Result<Json, String> {
++    let aggs: Aggregations = serde_json::from_value(req).map_err(|e| e.to_string())?;
++    let collector = AggregationCollector::from_aggs(aggs, Default::default());
++    let result = s.search(&AllQuery, &collector).map_err(|e| e.to_string())?;
++    Ok(serde_json::to_value(result).unwrap())
++}
++
++fn merged(shards: &[&Searcher], req: Json, prune: bool) -> Json {
++    let aggs: Aggregations = serde_json::from_value(req).unwrap();
++    let collector = DistributedAggregationCollector::from_aggs(aggs.clone(), Default::default());
++    let mut result = shards[0].search(&AllQuery, &collector).unwrap();
++    for shard in &shards[1..] {
++        result
++            .merge_fruits(shard.search(&AllQuery, &collector).unwrap())
++            .unwrap();
++    }
++    if prune {
++        for mode in [PruneMode::Intermediate, PruneMode::Final] {
++            result.prune_intermediate_results(&aggs, mode).unwrap();
++        }
++    }
++    let result = result.into_final_result(aggs, Default::default()).unwrap();
++    serde_json::to_value(result).unwrap()
++}
++
++fn ok(s: &Searcher, req: Json) -> Json {
++    run(s, req.clone()).unwrap_or_else(|e| ::std::panic!("{req}: {e}"))
++}
++
++fn rejected(s: &Searcher, req: Json) {
++    let result = run(s, req.clone());
++    ::std::assert!(result.is_err(), "{req} gave {result:?}");
++}
++
++fn stats(v: &Json) -> Json {
++    json!([v["count"], v["sum"], v["min"], v["max"], v["avg"]])
++}
++
++fn keys_and_counts(v: &Json) -> Json {
++    let buckets = v["buckets"].as_array().unwrap();
++    Json::Array(
++        buckets
++            .iter()
++            .map(|b| json!([b["key"], b["doc_count"]]))
++            .collect(),
++    )
++}
++
++fn leading_keys(v: &Json) -> Vec<Json> {
++    let buckets = v["buckets"].as_array().unwrap();
++    buckets
++        .iter()
++        .map(|b| match &b["key"] {
++            Json::Array(parts) => parts[0].clone(),
++            key => key.clone(),
++        })
++        .collect()
++}
++
++fn shop() -> Searcher {
++    index(&[
++        json!({"cat":"a","d":["1.00"]}),
++        json!({"cat":"a"}),
++        json!({"cat":"b","d":["3.00","6.00"]}),
++    ])
++}
++
++// reports::stats_include_every_occurrence_and_ignore_missing
++pub(crate) fn missing_price_counts_once_per_document() {
++    let s = shop();
++    let unpriced = index(&[json!({"cat":"a"})]);
++    let req = |missing: &str| json!({"s":{"decimal_stats":{"field":"d","missing":missing}}});
++    for missing in ["-2", "-2.00", "-2.000"] {
++        let local = ok(&s, req(missing));
++        ::std::assert_eq!(
++            stats(&local["s"]),
++            json!([4, "8.00", "-2.00", "6.00", "2.00"]),
++            "{missing}"
++        );
++        let distributed = merged(&[&s, &unpriced], req(missing), false);
++        ::std::assert_eq!(
++            stats(&distributed["s"]),
++            json!([5, "6.00", "-2.00", "6.00", "1.20"]),
++            "{missing}"
++        );
++    }
++    let nested = ok(
++        &s,
++        json!({"t":{"terms":{"field":"cat","order":{"_key":"asc"}},"aggs":req("-2")}}),
++    );
++    let buckets = &nested["t"]["buckets"];
++    ::std::assert_eq!(
++        stats(&buckets[0]["s"]),
++        json!([2, "-1.00", "-2.00", "1.00", "-0.50"])
++    );
++    ::std::assert_eq!(
++        stats(&buckets[1]["s"]),
++        json!([2, "9.00", "3.00", "6.00", "4.50"])
++    );
++    for missing in [
++        "1.001",
++        "junk",
++        "1e2",
++        "1000000000000000000000000000000000000",
++    ] {
++        rejected(&s, req(missing));
++    }
++    // Like every other decimal parameter, `missing` is a string, never a JSON number.
++    for missing in [json!(-2), json!(7.5)] {
++        rejected(
++            &s,
++            json!({"s":{"decimal_stats":{"field":"d","missing":missing}}}),
++        );
++    }
++    rejected(&index(&[]), req("junk"));
++    // With no segment, the scale check may wait for a segment that has the field.
++    if let Ok(out) = run(&index(&[]), req("1.001")) {
++        ::std::assert_eq!(stats(&out["s"]), json!([0, "0.00", null, null, null]));
++    }
++}
++
++// reports::empty_index_keeps_the_declared_scale
++pub(crate) fn empty_index_checks_range_bounds() {
++    let empty = index(&[]);
++    for band in [
++        json!({"key":"k","from":"1.001"}),
++        json!({"key":"k","to":"1.001"}),
++        json!({"key":"k","from":"2","to":"1"}),
++        json!({"key":"k","to":"1e2"}),
++        json!({"key":"k","to":"1000000000000000000000000000000000000"}),
++    ] {
++        rejected(
++            &empty,
++            json!({"r":{"decimal_range":{"field":"d","ranges":[band]}}}),
++        );
++    }
++    // Populated indexes reject these
++    // (reports::histogram_rejects_nonpositive_or_inexact_parameters). With no segment an
++    // implementation may reject them or return no buckets.
++    for (interval, offset) in [("0.001", "0"), ("0", "0"), ("1", "0.001")] {
++        let req =
++            json!({"h":{"decimal_histogram":{"field":"d","interval":interval,"offset":offset}}});
++        if let Ok(out) = run(&empty, req.clone()) {
++            ::std::assert_eq!(out["h"]["buckets"], json!([]), "{req}");
++        }
++    }
++    // Bounds and cursors are checked even on an empty index, also below another bucket.
++    rejected(
++        &empty,
++        json!({"t":{"terms":{"field":"cat"},"aggs":{"r":{"decimal_range":{"field":"d",
++            "ranges":[{"key":"k","to":"1.001"}]}}}}}),
++    );
++    let page = |missing_bucket: bool, after: &str| {
++        json!({"c":{"composite":{"size":1,"after":{"p":after},
++            "sources":[{"p":{"terms":{"field":"d","missing_bucket":missing_bucket}}}]}}})
++    };
++    rejected(&empty, page(false, "null:"));
++    for after in [
++        "decimal:99999999999999999999999999999999999999",
++        "decimal:1e2",
++    ] {
++        rejected(&empty, page(false, after));
++    }
++    rejected(
++        &empty,
++        json!({"t":{"terms":{"field":"cat"},"aggs":{"c":{"composite":{"size":1,
++            "after":{"p":"decimal:2.001"},"sources":[{"p":{"terms":{"field":"d"}}}]}}}}}),
++    );
++    ::std::assert_eq!(ok(&empty, page(true, "null:"))["c"]["buckets"], json!([]));
++    let shard = |req: Json| {
++        let aggs: Aggregations = serde_json::from_value(req).unwrap();
++        empty.search(
++            &AllQuery,
++            &DistributedAggregationCollector::from_aggs(aggs, Default::default()),
++        )
++    };
++    ::std::assert!(shard(
++        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}})
++    )
++    .is_err());
++    ::std::assert!(shard(page(false, "null:")).is_err());
++    // A term with no matching document still reports its prices at the field scale.
++    let zero = ok(
++        &shop(),
++        json!({"f":{"filter":"cat:b","aggs":{"t":{
++            "terms":{"field":"cat","min_doc_count":0,"order":{"_key":"asc"}},
++            "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}}}),
++    );
++    let terms = &zero["f"]["t"]["buckets"];
++    ::std::assert_eq!(terms[0]["key"], "a");
++    ::std::assert_eq!(terms[0]["doc_count"], 0);
++    ::std::assert_eq!(stats(&terms[0]["s"]), json!([0, "0.00", null, null, null]));
++    ::std::assert_eq!(
++        stats(&terms[1]["s"]),
++        json!([2, "9.00", "3.00", "6.00", "4.50"])
++    );
++    // The same holds when the aggregation is collected together with another collector.
++    let paired = |req: Json| {
++        let aggs: Aggregations = serde_json::from_value(req).unwrap();
++        empty.search(
++            &AllQuery,
++            &(
++                Count,
++                AggregationCollector::from_aggs(aggs, Default::default()),
++            ),
++        )
++    };
++    let (count, report) = paired(json!({"s":{"decimal_stats":{"field":"d"}}})).unwrap();
++    ::std::assert_eq!(count, 0);
++    ::std::assert_eq!(
++        stats(&serde_json::to_value(report).unwrap()["s"]),
++        json!([0, "0.00", null, null, null])
++    );
++    ::std::assert!(paired(
++        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}})
++    )
++    .is_err());
++    let band = ok(
++        &empty,
++        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k"}]},
++            "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++    );
++    ::std::assert_eq!(
++        stats(&band["r"]["buckets"][0]["s"]),
++        json!([0, "0.00", null, null, null])
++    );
++    let filtered = ok(
++        &empty,
++        json!({"f":{"filter":"*","aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++    );
++    ::std::assert_eq!(
++        stats(&filtered["f"]["s"]),
++        json!([0, "0.00", null, null, null])
++    );
++}
++
++// reports::histogram_fills_global_gaps_and_filters_by_documents_not_occurrences
++pub(crate) fn histograms_stay_within_parents_and_skip_wide_gaps() {
++    let nested = ok(
++        &shop(),
++        json!({"t":{"terms":{"field":"cat","order":{"_key":"asc"}},
++            "aggs":{"h":{"decimal_histogram":{"field":"d","interval":"1.5"}}}}}),
++    );
++    let buckets = &nested["t"]["buckets"];
++    ::std::assert_eq!(keys_and_counts(&buckets[0]["h"]), json!([["0.00", 1]]));
++    ::std::assert_eq!(
++        keys_and_counts(&buckets[1]["h"]),
++        json!([["3.00", 1], ["4.50", 0], ["6.00", 1]])
++    );
++    let far = index(&[
++        json!({"d":["-1000000000.00"]}),
++        json!({"d":["1000000000.00"]}),
++    ]);
++    let sparse = ok(
++        &far,
++        json!({"h":{"decimal_histogram":{"field":"d","interval":"0.01","min_doc_count":1}}}),
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&sparse["h"]),
++        json!([["-1000000000.00", 1], ["1000000000.00", 1]])
++    );
++}
++
++// paging::composite_cursor_uses_each_source_scale_and_direction
++pub(crate) fn composite_sources_count_each_document_once() {
++    let s = index(&[
++        json!({"cat":"a","d":["1","2","1.00"],"e":["0.5","0.5000"]}),
++        json!({"cat":"a","d":["1"],"e":["0.5"]}),
++    ]);
++    let both = ok(
++        &s,
++        json!({"c":{"composite":{"size":10,"sources":[
++            {"d":{"terms":{"field":"d"}}},{"e":{"terms":{"field":"e"}}}]}}}),
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&both["c"]),
++        json!([[{"d":"1.00","e":"0.5000"}, 2], [{"d":"2.00","e":"0.5000"}, 1]])
++    );
++    let resumed = ok(
++        &s,
++        json!({"c":{"composite":{"size":1,"sources":[
++            {"c":{"terms":{"field":"cat"}}},{"d":{"terms":{"field":"d","order":"desc"}}}],
++            "after":{"c":"str:a","d":"decimal:2.00"}}}}),
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&resumed["c"]),
++        json!([[{"c":"a","d":"1.00"}, 2]])
++    );
++    let top = "999999999999999999999999999999999999.99";
++    let edge = index(&[
++        json!({"d":[top]}),
++        json!({"d":["18446744073709551616.02"]}),
++        json!({"d":["1.00"]}),
++    ]);
++    for (order, cursor, next) in [
++        (
++            "desc",
++            ::std::format!("decimal:{top}0"),
++            "18446744073709551616.02",
++        ),
++        (
++            "asc",
++            "decimal:18446744073709551616.0200000000000000000".to_owned(),
++            top,
++        ),
++    ] {
++        let page = ok(
++            &edge,
++            json!({"c":{"composite":{"size":1,"after":{"d":cursor},
++                "sources":[{"d":{"terms":{"field":"d","order":order}}}]}}}),
++        );
++        ::std::assert_eq!(
++            keys_and_counts(&page["c"]),
++            json!([[{"d":next}, 1]]),
++            "{cursor}"
++        );
++    }
++}
++
++// terms_count_documents_and_order_before_truncating
++pub(crate) fn decimal_terms_follow_every_order() {
++    let s = index(&[
++        json!({"d":["1"]}),
++        json!({"d":["1.00","3"]}),
++        json!({"d":["1","3.00","2"]}),
++    ]);
++    let by_count = ok(
++        &s,
++        json!({"t":{"terms":{"field":"d","order":{"_count":"desc"}}}}),
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&by_count["t"]),
++        json!([["1.00", 3], ["3.00", 2], ["2.00", 1]])
++    );
++    let by_metric = ok(
++        &s,
++        json!({"t":{"terms":{"field":"d","order":{"s.count":"asc"}},
++            "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&by_metric["t"]),
++        json!([["2.00", 1], ["3.00", 2], ["1.00", 3]])
++    );
++
++    let docs: Vec<Json> = ["9", "-10", "2", "2", "10", "-9", "2.5", "9", "10", "-9"]
++        .iter()
++        .map(|price| json!({"d":[price]}))
++        .collect();
++    let (whole, left, right) = (index(&docs), index(&docs[..5]), index(&docs[5..]));
++    for (direction, first) in [("asc", json!(["-10.00", 1])), ("desc", json!(["10.00", 2]))] {
++        let req = json!({"t":{"terms":{"field":"d","size":1,"segment_size":1,
++            "order":{"_key":direction}}}});
++        ::std::assert_eq!(
++            keys_and_counts(&ok(&whole, req.clone())["t"]),
++            json!([first]),
++            "{direction}"
++        );
++        let pruned = merged(&[&left, &right], req, true);
++        ::std::assert_eq!(
++            pruned["t"]["buckets"][0]["key"],
++            first[0],
++            "{direction}, merged"
++        );
++    }
++}
++
++// reports::one_cent_decides_the_order_of_large_nested_prices
++pub(crate) fn wide_totals_and_multi_terms_keep_exact_order() {
++    let close = index(&[
++        json!({"cat":"m","kind":1,"d":"18446744073709551616.02"}),
++        json!({"cat":"h","kind":1,"d":"18446744073709551616.03"}),
++        json!({"cat":"l","kind":1,"d":"18446744073709551616.01"}),
++    ]);
++    let top = "999999999999999999999999999999999999.99";
++    let wide = index(&[
++        json!({"cat":"m","d":[top, top, top]}),
++        json!({"cat":"h","d":[top, top, top, top]}),
++        json!({"cat":"l","d":[top, top]}),
++    ]);
++    for (direction, expected) in [("asc", ["l", "m", "h"]), ("desc", ["h", "m", "l"])] {
++        let pairs = ok(
++            &close,
++            json!({"t":{"multi_terms":{"terms":[{"field":"cat"},{"field":"kind"}],
++                "order":{"s.max":direction}},"aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++        );
++        ::std::assert_eq!(
++            leading_keys(&pairs["t"]),
++            expected,
++            "multi_terms {direction}"
++        );
++        let totals = ok(
++            &wide,
++            json!({"t":{"terms":{"field":"cat","order":{"s.sum":direction}},
++                "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++        );
++        ::std::assert_eq!(leading_keys(&totals["t"]), expected, "sum {direction}");
++    }
++}
+diff --git a/tests/decimal_cases_0a499e/facets.rs b/tests/decimal_cases_0a499e/facets.rs
+new file mode 100644
+index 0000000..a19876c
+--- /dev/null
++++ b/tests/decimal_cases_0a499e/facets.rs
+@@ -0,0 +1,361 @@
++use tantivy::{IndexSettings, IndexSortByField};
++
++use super::*;
++
++// Exercise both the ordinary collector over multiple segments and an explicit
++// merge of independent collectors whose segment ordinals start at zero.
++fn collect(shards: &[&Searcher], request: &Json) -> Json {
++    let req: Aggregations = serde_json::from_value(request.clone()).unwrap();
++    if let [s] = shards {
++        let agg = AggregationCollector::from_aggs(req, Default::default());
++        return serde_json::to_value(s.search(&AllQuery, &agg).unwrap()).unwrap();
++    }
++    let agg = DistributedAggregationCollector::from_aggs(req.clone(), Default::default());
++    let mut parts = shards.iter().map(|s| s.search(&AllQuery, &agg).unwrap());
++    let mut merged = parts.next().unwrap();
++    for partial in parts {
++        merged.merge_fruits(partial).unwrap();
++    }
++    serde_json::to_value(merged.into_final_result(req, Default::default()).unwrap()).unwrap()
++}
++
++#[test]
++fn named_price_bands_are_half_open_overlapping_and_keep_request_order() {
++    let s = fixture();
++    let ranges = json!([
++        {"key":"premium","from":NEXT},
++        {"key":"below","to":"-10"},
++        {"key":"central","from":"-2.500","to":"2.5"},
++        {"key":"empty","from":"11","to":"12"},
++        {"key":"overlap","from":"-10","to":"0.01"},
++        {"key":"one cent","from":CENT,"to":NEXT},
++    ]);
++    for field in ["column", "price"] {
++        let req = json!({"prices":{"decimal_range":{"field":field,"ranges":ranges}}});
++        let result = collect(&[&s], &req);
++        ::std::assert_eq!(
++            keys_and_counts(result),
++            json!([
++                ["premium", 2],
++                ["below", 1],
++                ["central", 4],
++                ["empty", 0],
++                ["overlap", 5],
++                ["one cent", 1]
++            ])
++        );
++    }
++    record_completion("facets::named_price_bands_are_half_open_overlapping_and_keep_request_order");
++}
++
++#[test]
++fn named_bands_reject_duplicate_empty_or_invalid_keys_and_bounds() {
++    let s = fixture();
++    for ranges in [
++        json!([{"key":"same","to":"1"},{"key":"same","from":"1"}]),
++        json!([{"key":"","to":"1"}]),
++        json!([{"from":"1"}]),
++        json!([{"key":3,"from":"1"}]),
++        json!([{"key":"zero","from":"1","to":"1.000"}]),
++        json!([{"key":"reversed","from":"10","to":"2"}]),
++        json!([{"key":"fraction","to":"1.001"}]),
++        json!([{"key":"lower","from":"1.001","to":"2"}]),
++        json!([{"key":"upper","from":"1","to":"2.001"}]),
++        json!([{"key":"non-decimal","from":"1e2"}]),
++        json!([{"key":"overflow","from":"1000000000000000000000000000000000000"}]),
++        json!([{"key":"number","from":2}]),
++        json!([{"key":"number","to":2}]),
++    ] {
++        let req = json!({"bands":{"decimal_range":{"field":"column","ranges":ranges}}});
++        if let Ok(parsed) = serde_json::from_value::<Aggregations>(req) {
++            let agg = AggregationCollector::from_aggs(parsed, Default::default());
++            ::std::assert!(s.search(&AllQuery, &agg).is_err(), "{ranges}");
++        }
++    }
++    record_completion("facets::named_bands_reject_duplicate_empty_or_invalid_keys_and_bounds");
++}
++
++const PRICES: &[&[&str]] = &[
++    &[],
++    &[NEXT, "-3", "-3.00"],
++    &["2", "1.75", "2.00"],
++    &["-1.25", "11"],
++    &[CENT],
++    &["10"],
++    &["2.00"],
++    &["-0.00"],
++];
++
++fn offers(ids: std::ops::Range<usize>) -> Searcher {
++    let mut b = Schema::builder();
++    b.add_decimal_field("price", 2, FAST);
++    b.add_u64_field("id", FAST);
++    b.add_u64_field("group", FAST);
++    let schema = b.build();
++    let index = Index::create_in_ram(schema.clone());
++    let mut w = writer(&index);
++    for number in ids {
++        let mut doc = json!({"id":number,"group":number % 2});
++        if !PRICES[number].is_empty() {
++            doc["price"] = json!(PRICES[number]);
++        }
++        w.add_document(parse_doc(&schema, doc)).unwrap();
++        if number == 3 {
++            w.commit().unwrap();
++        }
++    }
++    w.commit().unwrap();
++    w.wait_merging_threads().unwrap();
++    searcher(&index)
++}
++
++fn ordinary_and_distributed(request: &Json) -> [Json; 2] {
++    let all = offers(0..8);
++    let left = offers(0..4);
++    let right = offers(4..8);
++    [
++        collect(&[&all], request),
++        collect(&[&left, &right], request),
++    ]
++}
++
++#[test]
++fn range_subaggregations_receive_each_document_once_per_matching_band() {
++    let req = json!({"bands":{
++        "decimal_range":{"field":"price","ranges":[
++            {"key":"sale","from":"1.75","to":"2.01"},
++            {"key":"two","from":"2","to":"2.01"},
++            {"key":"none","from":"7","to":"8"},
++            {"key":"small","from":"0","to":"1.99"}
++        ]},
++        "aggs":{"prices":{"decimal_stats":{"field":"price"}}}
++    }});
++    for result in ordinary_and_distributed(&req) {
++        let bands = result["bands"]["buckets"].as_array().unwrap();
++        let actual: Vec<_> = bands
++            .iter()
++            .map(|b| {
++                let stats = &b["prices"];
++                json!([
++                    b["key"],
++                    b["doc_count"],
++                    stats["count"],
++                    stats["sum"],
++                    stats["avg"]
++                ])
++            })
++            .collect();
++        ::std::assert_eq!(
++            json!(actual),
++            json!([
++                ["sale", 2, 4, "7.75", "1.94"],
++                ["two", 2, 4, "7.75", "1.94"],
++                ["none", 0, 0, "0.00", null],
++                ["small", 2, 4, "5.75", "1.44"]
++            ])
++        );
++    }
++    record_completion("facets::range_subaggregations_receive_each_document_once_per_matching_band");
++}
++
++fn hit_request(direction: &str, from: usize, size: usize) -> Json {
++    json!({"top_hits":{
++        "size":size,"from":from,"sort":[{"price":direction},{"id":"desc"}],
++        "docvalue_fields":["price","id"]
++    }})
++}
++
++fn assert_hits(result: &Json, expected: &[usize]) {
++    let values = [
++        json!([]),
++        json!([NEXT, "-3.00", "-3.00"]),
++        json!(["2.00", "1.75", "2.00"]),
++        json!(["-1.25", "11.00"]),
++        json!([CENT]),
++        json!(["10.00"]),
++        json!(["2.00"]),
++        json!(["0.00"]),
++    ];
++    let hits = result["hits"].as_array().unwrap();
++    ::std::assert_eq!(hits.len(), expected.len());
++    for (hit, &number) in hits.iter().zip(expected) {
++        let prices = &values[number];
++        ::std::assert_eq!(hit["sort"], json!([prices[0], number]));
++        ::std::assert_eq!(hit["docvalue_fields"]["id"], json!([number]));
++        ::std::assert_eq!(hit["docvalue_fields"]["price"], *prices);
++    }
++}
++
++#[test]
++fn decimal_top_hits_expose_exact_sort_keys_and_all_doc_values() {
++    let req = json!({
++        "low":hit_request("asc",0,8),
++        "high":hit_request("desc",0,8),
++        "window":hit_request("desc",1,4),
++        "by_id":{"top_hits":{"size":3,"sort":[{"id":"asc"}],"docvalue_fields":["price"]}},
++        "only_sort":{"top_hits":{"size":2,"sort":[{"price":"desc"}]}}
++    });
++    for result in ordinary_and_distributed(&req) {
++        assert_hits(&result["low"], &[3, 7, 6, 2, 5, 4, 1, 0]);
++        assert_hits(&result["high"], &[1, 4, 5, 6, 2, 7, 3, 0]);
++        assert_hits(&result["window"], &[4, 5, 6, 2]);
++        // Requesting the values and sorting by them work independently.
++        let by_id = &result["by_id"]["hits"];
++        ::std::assert_eq!(by_id[0]["docvalue_fields"]["price"], json!([]));
++        ::std::assert_eq!(
++            by_id[1]["docvalue_fields"]["price"],
++            json!([NEXT, "-3.00", "-3.00"])
++        );
++        ::std::assert_eq!(
++            by_id[2]["docvalue_fields"]["price"],
++            json!(["2.00", "1.75", "2.00"])
++        );
++        let sorted = &result["only_sort"]["hits"];
++        ::std::assert_eq!(sorted[0]["sort"], json!([NEXT]));
++        ::std::assert_eq!(sorted[1]["sort"], json!([CENT]));
++    }
++    record_completion("facets::decimal_top_hits_expose_exact_sort_keys_and_all_doc_values");
++}
++
++#[test]
++fn a_decimal_secondary_sort_breaks_ties_within_each_group() {
++    let req = json!({"best":{"top_hits":{
++        "sort":[{"group":"desc"},{"price":"asc"},{"id":"desc"}],
++        "size":8, "docvalue_fields":["id"]
++    }}});
++    for result in ordinary_and_distributed(&req) {
++        let hits = result["best"]["hits"].as_array().unwrap();
++        let ids: Vec<_> = hits
++            .iter()
++            .map(|hit| hit["docvalue_fields"]["id"][0].as_u64().unwrap())
++            .collect();
++        ::std::assert_eq!(ids, [3, 7, 5, 1, 6, 2, 4, 0]);
++        ::std::assert_eq!(hits[3]["sort"], json!([1, NEXT, 1]));
++        ::std::assert_eq!(hits[6]["sort"], json!([0, CENT, 4]));
++        ::std::assert_eq!(hits[7]["sort"], json!([0, null, 0]));
++    }
++    record_completion("facets::a_decimal_secondary_sort_breaks_ties_within_each_group");
++}
++
++#[test]
++fn top_hits_in_price_bands_sort_by_first_value_even_when_another_value_matches() {
++    let req = json!({"bands":{
++        "decimal_range":{"field":"price","ranges":[
++            {"key":"negative","to":"0"},
++            {"key":"large","from":CENT}
++        ]},
++        "aggs":{"best":hit_request("desc",0,2)}
++    }});
++    for result in ordinary_and_distributed(&req) {
++        let bands = &result["bands"]["buckets"];
++        assert_hits(&bands[0]["best"], &[1, 3]);
++        assert_hits(&bands[1]["best"], &[1, 4]);
++    }
++    record_completion(
++        "facets::top_hits_in_price_bands_sort_by_first_value_even_when_another_value_matches",
++    );
++}
++
++fn presort(order: Order) {
++    let settings = IndexSettings {
++        sort_by_field: Some(IndexSortByField {
++            field: "price".to_owned(),
++            order,
++        }),
++        ..Default::default()
++    };
++    let index = Index::builder()
++        .schema(prices())
++        .settings(settings)
++        .create_in_ram()
++        .unwrap();
++    let mut w = writer(&index);
++    let rows: &[(&[&str], &[i128])] = &[
++        (&["2"], &[200]),
++        (&[], &[]),
++        (&[NEXT, "-100"], &[WIDE + 1, -10000]),
++        (&[CENT], &[WIDE]),
++        (&["-0.01", MAX], &[-1, LIMIT]),
++        (&[MAX], &[LIMIT]),
++        (&["-10"], &[-1000]),
++        (&["0"], &[0]),
++        (&[MIN], &[-LIMIT]),
++        (&["18446744073709551616.00"], &[WIDE - 1]),
++    ];
++    // Insert adjacent cents opposite to the requested order in the same segment.
++    let mut insertion = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
++    if order == Order::Desc {
++        insertion.swap(2, 3);
++    }
++    for number in insertion {
++        let mut doc = json!({"id":number});
++        if !rows[number].0.is_empty() {
++            doc["price"] = json!(rows[number].0);
++        }
++        w.add_document(parse_doc(&index.schema(), doc)).unwrap();
++        if number == 4 {
++            w.commit().unwrap();
++        }
++    }
++    w.commit().unwrap();
++
++    // Compare physical document order, independently of the order of segments.
++    let check_segments = |mut ascending: Vec<Vec<u64>>| {
++        let s = searcher(&index);
++        let mut actual = Vec::new();
++        for (ord, seg) in s.segment_readers().iter().enumerate() {
++            let col = seg.fast_fields().decimal("price").unwrap();
++            let ids: Vec<_> = seg
++                .doc_ids_alive()
++                .map(|doc_id| {
++                    let addr = DocAddress {
++                        segment_ord: ord as u32,
++                        doc_id,
++                    };
++                    let number = id(&s, addr);
++                    let values: Vec<_> = col.values_for_doc(doc_id).collect();
++                    ::std::assert_eq!(values, rows[number as usize].1);
++                    ::std::assert_eq!(col.first(doc_id), values.first().copied());
++                    number
++                })
++                .collect();
++            actual.push(ids);
++        }
++        if order == Order::Desc {
++            for ids in &mut ascending {
++                ids.reverse();
++            }
++        }
++        actual.sort();
++        ascending.sort();
++        ::std::assert_eq!(actual, ascending);
++        check(&s, &::std::format!("price:{NEXT}"), &[2]);
++        check(&s, &::std::format!("price:[{CENT} TO {NEXT}]"), &[2, 3]);
++    };
++    check_segments(::std::vec![
++        ::std::vec![1, 4, 0, 3, 2],
++        ::std::vec![8, 6, 7, 9, 5]
++    ]);
++    w.delete_term(Term::from_field_u64(
++        index.schema().get_field("id").unwrap(),
++        0,
++    ));
++    w.commit().unwrap();
++    w.merge(&index.searchable_segment_ids().unwrap())
++        .wait()
++        .unwrap();
++    w.wait_merging_threads().unwrap();
++    check_segments(::std::vec![::std::vec![1, 8, 6, 4, 7, 9, 3, 2, 5]]);
++}
++
++#[test]
++fn ascending_decimal_index_order_survives_an_interleaving_merge() {
++    presort(Order::Asc);
++    record_completion("facets::ascending_decimal_index_order_survives_an_interleaving_merge");
++}
++
++#[test]
++fn descending_decimal_index_order_survives_an_interleaving_merge() {
++    presort(Order::Desc);
++    record_completion("facets::descending_decimal_index_order_survives_an_interleaving_merge");
++}
+diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
+new file mode 100644
+index 0000000..a5e6fa6
+--- /dev/null
++++ b/tests/decimal_cases_0a499e/main.rs
+@@ -0,0 +1,831 @@
++mod edges;
++mod facets;
++mod paging;
++mod reports;
++
++use std::ops::Bound::{Excluded, Included};
++
++use serde_json::{json, Value as Json};
++use tantivy::aggregation::agg_req::Aggregations;
++use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
++use tantivy::collector::sort_key::SortByErasedType;
++use tantivy::collector::{Count, DocSetCollector, TopDocs};
++use tantivy::merge_policy::NoMergePolicy;
++use tantivy::query::{AllQuery, Query, QueryParser, RangeQuery, TermQuery};
++use tantivy::schema::{
++    Decimal, Document, IndexRecordOption, OwnedValue, Schema, TantivyDocument, Term, Type, Value,
++    FAST, INDEXED, STORED, STRING,
++};
++use tantivy::{DocAddress, Index, IndexWriter, Order, Searcher};
++
++const MAX: &str = "999999999999999999999999999999999999.99";
++const MIN: &str = "-999999999999999999999999999999999999.99";
++const LIMIT: i128 = 10i128.pow(38) - 1;
++const TICK: &str = "0.00000000000000000000000000000000000001";
++const CENT: &str = "18446744073709551616.01";
++const NEXT: &str = "18446744073709551616.02";
++const WIDE: i128 = (1i128 << 64) * 100 + 1;
++
++fn prices() -> Schema {
++    let mut b = Schema::builder();
++    b.add_u64_field("id", STORED | INDEXED);
++    b.add_decimal_field("price", 2, INDEXED | FAST | STORED);
++    b.add_decimal_field("post", 2, INDEXED);
++    b.add_decimal_field("column", 2, FAST);
++    b.build()
++}
++
++fn parse_doc(schema: &Schema, input: Json) -> TantivyDocument {
++    TantivyDocument::parse_json(schema, &input.to_string()).unwrap()
++}
++
++fn as_json(schema: &Schema, doc: &TantivyDocument) -> Json {
++    serde_json::from_str(&doc.to_json(schema)).unwrap()
++}
++
++#[test]
++fn schema_roundtrips_type_and_independent_flags() {
++    let encoded = serde_json::to_string(&prices()).unwrap();
++    let schema: Schema = serde_json::from_str(&encoded).unwrap();
++    let metadata = fixture().index().fields_metadata().unwrap();
++    for (name, indexed, fast, stored) in [
++        ("price", true, true, true),
++        ("post", true, false, false),
++        ("column", false, true, false),
++    ] {
++        let entry = schema.get_field_entry(schema.get_field(name).unwrap());
++        ::std::assert_eq!(entry.field_type().value_type(), Type::Decimal);
++        ::std::assert_eq!(entry.is_indexed(), indexed);
++        ::std::assert_eq!(entry.is_fast(), fast);
++        ::std::assert_eq!(entry.is_stored(), stored);
++
++        let mut fields = metadata.iter().filter(|field| field.field_name == name);
++        let field = fields.next().unwrap();
++        ::std::assert!(fields.next().is_none(), "{name}");
++        ::std::assert_eq!(field.typ, Type::Decimal, "{name}");
++        ::std::assert_eq!(field.is_indexed(), indexed, "{name}");
++        ::std::assert_eq!(field.is_fast(), fast, "{name}");
++        ::std::assert_eq!(field.stored, stored, "{name}");
++    }
++    let doc = parse_doc(&schema, json!({"price":"1.1"}));
++    ::std::assert_eq!(as_json(&schema, &doc), json!({"price":["1.10"]}));
++    record_completion("schema_roundtrips_type_and_independent_flags");
++}
++
++#[test]
++fn parse_and_display_preserve_the_declared_scale() {
++    let padded = ::std::format!("{MAX}0");
++    for (raw, scale, units, expected) in [
++        ("-000.0000", 2, 0, "0.00"),
++        ("0012", 3, 12000, "12.000"),
++        ("-0001.20000", 2, -120, "-1.20"),
++        ("-0.0007", 5, -70, "-0.00070"),
++        ("12.000", 0, 12, "12"),
++        ("-100", 0, -100, "-100"),
++        (TICK, 38, 1, TICK),
++        (MIN, 2, -LIMIT, MIN),
++        (MAX, 2, LIMIT, MAX),
++        (padded.as_str(), 2, LIMIT, MAX),
++        (CENT, 2, WIDE, CENT),
++        (NEXT, 2, WIDE + 1, NEXT),
++    ] {
++        let decimal = Decimal::parse(raw, scale).unwrap();
++        ::std::assert_eq!(decimal.unscaled(), units, "{raw}");
++        ::std::assert_eq!(decimal.to_string(), expected, "{raw}");
++    }
++    record_completion("parse_and_display_preserve_the_declared_scale");
++}
++
++#[test]
++fn parse_rejects_out_of_range_scales_and_coefficients() {
++    for (raw, scale) in [
++        ("0", 39),
++        ("1", 255),
++        ("1", 38),
++        ("-1", 38),
++        ("1000000000000000000000000000000000000", 2),
++        ("-1000000000000000000000000000000000000", 2),
++        ("999999999999999999999999999999999999999999999999999", 0),
++    ] {
++        ::std::assert!(
++            Decimal::parse(raw, scale).is_err(),
++            "{raw} at scale {scale}"
++        );
++    }
++    record_completion("parse_rejects_out_of_range_scales_and_coefficients");
++}
++
++#[test]
++fn no_silent_rounding_on_any_input_path() {
++    let index = Index::create_in_ram(prices());
++    let parser = QueryParser::for_index(&index, ::std::vec![]);
++    for bad in [
++        "0.001",
++        "-99.99001",
++        "1000000000000000000000000000000000000",
++    ] {
++        ::std::assert!(Decimal::parse(bad, 2).is_err());
++        let input = json!({"price":["0.01",bad]});
++        ::std::assert!(TantivyDocument::parse_json(&index.schema(), &input.to_string()).is_err());
++        for query in [
++            ::std::format!("price:{bad}"),
++            ::std::format!("price: IN [1 {bad}]"),
++            ::std::format!("post:[{bad} TO 10]"),
++            ::std::format!("column:[* TO {bad}]"),
++        ] {
++            ::std::assert!(parser.parse_query(&query).is_err(), "{query}");
++        }
++    }
++    ::std::assert!(Decimal::parse("4.1", 0).is_err());
++    record_completion("no_silent_rounding_on_any_input_path");
++}
++
++#[test]
++fn reject_non_decimal_syntax() {
++    let schema = prices();
++    for raw in [
++        "", " ", " 4", "4 ", "+4", "--1", "-", ".", ".01", "1.", "1.2.3", "2e1", "0x10", "5_000",
++        "1,000", "NaN", "-inf", "１２", "1.00x",
++    ] {
++        ::std::assert!(Decimal::parse(raw, 2).is_err(), "{raw:?}");
++        let input = json!({"price":raw});
++        ::std::assert!(
++            TantivyDocument::parse_json(&schema, &input.to_string()).is_err(),
++            "{raw:?}"
++        );
++    }
++    let index = Index::create_in_ram(schema);
++    let parser = QueryParser::for_index(&index, ::std::vec![]);
++    for query in [
++        "price:2e1",
++        "post:NaN",
++        "price: IN [1 2e1]",
++        "column:[2e1 TO *]",
++    ] {
++        ::std::assert!(parser.parse_query(query).is_err(), "{query}");
++    }
++    record_completion("reject_non_decimal_syntax");
++}
++
++#[test]
++fn json_requires_strings_including_array_elements() {
++    for input in [
++        json!(2),
++        json!(-3),
++        json!(1.25),
++        json!(true),
++        json!(null),
++        json!({"value":"1"}),
++        json!(["2", 3]),
++        json!([["1.25"]]),
++    ] {
++        let doc = json!({"price":input});
++        ::std::assert!(
++            TantivyDocument::parse_json(&prices(), &doc.to_string()).is_err(),
++            "{doc}"
++        );
++    }
++    record_completion("json_requires_strings_including_array_elements");
++}
++
++fn writer(index: &Index) -> IndexWriter {
++    let writer = index.writer_with_num_threads(1, 20_000_000).unwrap();
++    writer.set_merge_policy(Box::new(NoMergePolicy));
++    writer
++}
++
++fn searcher(index: &Index) -> Searcher {
++    index.reader().unwrap().searcher()
++}
++
++fn stored(s: &Searcher, addr: DocAddress) -> TantivyDocument {
++    s.doc(addr).unwrap()
++}
++
++fn id(s: &Searcher, addr: DocAddress) -> u64 {
++    let field = s.schema().get_field("id").unwrap();
++    stored(s, addr).get_first(field).unwrap().as_u64().unwrap()
++}
++
++fn matches(s: &Searcher, query: &dyn Query) -> Vec<u64> {
++    let (count, hits) = s.search(query, &(Count, DocSetCollector)).unwrap();
++    ::std::assert_eq!(count, hits.len(), "duplicate hits for {query:?}");
++    let mut ids: Vec<_> = hits.into_iter().map(|addr| id(s, addr)).collect();
++    ids.sort_unstable();
++    ids
++}
++
++fn check(s: &Searcher, text: &str, expected: &[u64]) {
++    let parser = QueryParser::for_index(s.index(), ::std::vec![]);
++    let query = parser.parse_query(text).unwrap();
++    ::std::assert_eq!(matches(s, &*query), expected, "{text}");
++}
++
++// Each row pairs the string sent by a client with the expected number of cents.
++// Indices into this table are durable document ids, independent of segment order.
++const ROWS: &[&[(&str, i128)]] = &[
++    &[],
++    &[(MAX, LIMIT)],
++    &[("-10", -1000), ("-2.500", -250), ("-10.00", -1000)],
++    &[(NEXT, WIDE + 1), ("2.50", 250)],
++    &[("-0.01", -1)],
++    &[("-0", 0)],
++    &[(MIN, -LIMIT)],
++    &[("02.50", 250), ("-10.00", -1000), ("2.5", 250)],
++    &[(CENT, WIDE)],
++    &[("10.00", 1000)],
++    &[("-2.500", -250), ("10.0", 1000), ("10.0000", 1000)],
++];
++
++fn populate(index: &Index, ids: std::ops::Range<usize>) {
++    let mut w = writer(index);
++    let schema = index.schema();
++    for i in ids {
++        let mut doc = json!({"id":i});
++        if !ROWS[i].is_empty() {
++            let input: Vec<_> = ROWS[i].iter().map(|(raw, _)| *raw).collect();
++            doc = json!({"id":i,"price":input,"post":input,"column":input});
++        }
++        w.add_document(parse_doc(&schema, doc)).unwrap();
++        // Include an entire segment without prices, and separate adjacent large values.
++        if ::std::matches!(i, 0 | 3 | 7) {
++            w.commit().unwrap();
++        }
++    }
++    w.commit().unwrap();
++    w.wait_merging_threads().unwrap();
++}
++
++fn fixture() -> Searcher {
++    let index = Index::create_in_ram(prices());
++    populate(&index, 0..ROWS.len());
++    searcher(&index)
++}
++
++fn cents(s: &Searcher, field: &str, raw: &str) -> Term {
++    let f = s.schema().get_field(field).unwrap();
++    Term::from_field_decimal(f, Decimal::parse(raw, 2).unwrap())
++}
++
++#[test]
++fn native_document_values_roundtrip_through_store_and_postings() {
++    let schema = prices();
++    let price = schema.get_field("price").unwrap();
++    let mut doc = TantivyDocument::default();
++    doc.add_u64(schema.get_field("id").unwrap(), 12);
++    for value in [CENT, "-0.000", "-3.1", CENT] {
++        doc.add_decimal(price, Decimal::parse(value, 2).unwrap());
++    }
++    let index = Index::create_in_ram(schema);
++    let mut w = writer(&index);
++    w.add_document(doc).unwrap();
++    w.commit().unwrap();
++    let s = searcher(&index);
++    let term = cents(&s, "price", CENT);
++    ::std::assert_eq!(term.typ(), Type::Decimal);
++    ::std::assert_eq!(s.doc_freq(&term).unwrap(), 1);
++    let query = TermQuery::new(term, IndexRecordOption::Basic);
++    let hits = s.search(&query, &DocSetCollector).unwrap();
++    ::std::assert_eq!(hits.len(), 1);
++    let addr = *hits.iter().next().unwrap();
++    let doc = stored(&s, addr);
++    ::std::assert_eq!(
++        as_json(s.schema(), &doc),
++        json!({"id":[12],"price":[CENT, "0.00", "-3.10", CENT]})
++    );
++    let values: Vec<_> = doc
++        .get_all(price)
++        .map(|v| v.as_decimal().unwrap().unscaled())
++        .collect();
++    ::std::assert_eq!(values, [WIDE, 0, -310, WIDE]);
++    check(&s, "price:-3.10", &[12]);
++    check(&s, &::std::format!("price:{NEXT}"), &[]);
++    record_completion("native_document_values_roundtrip_through_store_and_postings");
++}
++
++#[test]
++fn exact_and_set_queries_share_normalized_terms() {
++    let s = fixture();
++    for field in ["post", "price"] {
++        check(&s, &::std::format!("{field}:-0002.5000"), &[2, 10]);
++        check(&s, &::std::format!("{field}:0.00"), &[5]);
++        check(&s, &::std::format!("{field}:{NEXT}"), &[3]);
++        check(&s, &::std::format!("{field}:{CENT}"), &[8]);
++        check(
++            &s,
++            &::std::format!("{field}: IN [-0.000 2.5 -2.50 {CENT}]"),
++            &[2, 3, 5, 7, 8, 10],
++        );
++        check(&s, &::std::format!("{field}: IN [0 {CENT}]"), &[5, 8]);
++        let term = cents(&s, field, "-10.000");
++        ::std::assert_eq!(s.doc_freq(&term).unwrap(), 2);
++        let q = TermQuery::new(term, IndexRecordOption::Basic);
++        ::std::assert_eq!(matches(&s, &q), [2, 7]);
++        let scored = s
++            .search(&q, &TopDocs::with_limit(10).order_by_score())
++            .unwrap();
++        let mut ids: Vec<_> = scored.into_iter().map(|(_, addr)| id(&s, addr)).collect();
++        ids.sort_unstable();
++        ::std::assert_eq!(ids, [2, 7]);
++    }
++    // Tantivy falls back to a fast range for unscored TermQuery lookups.
++    let q = TermQuery::new(cents(&s, "column", "-10.000"), IndexRecordOption::Basic);
++    ::std::assert_eq!(matches(&s, &q), [2, 7]);
++    record_completion("exact_and_set_queries_share_normalized_terms");
++}
++
++#[test]
++fn open_and_bounded_ranges_match_any_value_once() {
++    let s = fixture();
++    for field in ["post", "column", "price"] {
++        for (range, ids) in [
++            ("[-10 TO 2.5]", &[2, 3, 4, 5, 7, 10][..]),
++            ("{-10 TO 2.50}", &[2, 4, 5, 10]),
++            ("{-2.5 TO 0]", &[4, 5]),
++            ("[-0.0100 TO 2.5}", &[4, 5]),
++            ("[* TO -10}", &[6]),
++            ("[* TO -10]", &[2, 6, 7]),
++            ("{2.5 TO *]", &[1, 3, 8, 9, 10]),
++            ("[-0.00 TO 0.000]", &[5]),
++            ("{0 TO 0.01}", &[]),
++        ] {
++            check(&s, &::std::format!("{field}:{range}"), ids);
++        }
++    }
++    record_completion("open_and_bounded_ranges_match_any_value_once");
++}
++
++#[test]
++fn inclusive_and_exclusive_bounds_at_precision_limits() {
++    let s = fixture();
++    for field in ["post", "column", "price"] {
++        check(
++            &s,
++            &::std::format!("{field}:[{MIN} TO {MAX}]"),
++            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
++        );
++        check(&s, &::std::format!("{field}:[* TO {MIN}}}"), &[]);
++        check(&s, &::std::format!("{field}:{{{MAX} TO *]"), &[]);
++        check(&s, &::std::format!("{field}:[{CENT} TO {NEXT}}}"), &[8]);
++        let query = RangeQuery::new(
++            Excluded(cents(&s, field, CENT)),
++            Included(cents(&s, field, NEXT)),
++        );
++        ::std::assert_eq!(matches(&s, &query), [3], "{field}");
++    }
++    record_completion("inclusive_and_exclusive_bounds_at_precision_limits");
++}
++
++fn verify_live_rows(s: &Searcher, ids: &[u64]) {
++    let price = s.schema().get_field("price").unwrap();
++    ::std::assert_eq!(matches(s, &AllQuery), ids);
++    let priced: Vec<_> = ids
++        .iter()
++        .copied()
++        .filter(|&i| !ROWS[i as usize].is_empty())
++        .collect();
++    check(s, "price:*", &priced);
++    check(s, "column:*", &priced);
++    for addr in s.search(&AllQuery, &DocSetCollector).unwrap() {
++        let row = id(s, addr) as usize;
++        let expected: Vec<_> = ROWS[row].iter().map(|(_, n)| *n).collect();
++        let fast = s.segment_reader(addr.segment_ord).fast_fields();
++        for name in ["price", "column"] {
++            let col: tantivy::fastfield::Column<i128> = fast.decimal(name).unwrap();
++            let units: Vec<i128> = col.values_for_doc(addr.doc_id).collect();
++            ::std::assert_eq!(units, expected, "{name}, row {row}");
++        }
++        let doc = stored(s, addr);
++        let units: Vec<_> = doc
++            .get_all(price)
++            .map(|v| v.as_decimal().unwrap().unscaled())
++            .collect();
++        ::std::assert_eq!(units, expected, "stored row {row}");
++        let json = as_json(s.schema(), &doc);
++        ::std::assert!(json.get("post").is_none() && json.get("column").is_none());
++    }
++}
++
++#[test]
++fn sparse_columns_keep_order_and_duplicates_separate_from_storage() {
++    let s = fixture();
++    verify_live_rows(&s, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
++    for segment in s.segment_readers() {
++        let fast = segment.fast_fields();
++        ::std::assert!(fast.decimal("post").is_err());
++        ::std::assert!(fast.ip_addr("price").is_err());
++    }
++    record_completion("sparse_columns_keep_order_and_duplicates_separate_from_storage");
++}
++
++fn sorted_ids(s: &Searcher, field: &str, order: Order, limit: usize) -> Vec<u64> {
++    let top = TopDocs::with_limit(limit).order_by((SortByErasedType::for_field(field), order));
++    let hits = s.search(&AllQuery, &top).unwrap();
++    hits.into_iter()
++        .map(|(key, addr)| {
++            let row = id(s, addr);
++            if let Some((raw, n)) = ROWS[row as usize].first() {
++                let price = (&key).as_decimal().unwrap();
++                ::std::assert_eq!(price.unscaled(), *n);
++                ::std::assert_eq!(
++                    price.to_string(),
++                    Decimal::parse(raw, 2).unwrap().to_string()
++                );
++            } else {
++                ::std::assert!(::std::matches!(key, OwnedValue::Null));
++            }
++            row
++        })
++        .collect()
++}
++
++#[test]
++fn erased_sort_uses_the_first_value_across_segments_and_puts_missing_last() {
++    let s = fixture();
++    for field in ["price", "column"] {
++        ::std::assert_eq!(
++            sorted_ids(&s, field, Order::Asc, 20),
++            [6, 2, 10, 4, 5, 7, 9, 8, 3, 1, 0]
++        );
++        ::std::assert_eq!(
++            sorted_ids(&s, field, Order::Desc, 20),
++            [1, 3, 8, 9, 7, 5, 4, 10, 2, 6, 0]
++        );
++        ::std::assert_eq!(sorted_ids(&s, field, Order::Desc, 3), [1, 3, 8]);
++    }
++    record_completion("erased_sort_uses_the_first_value_across_segments_and_puts_missing_last");
++}
++
++fn request(field: &str, order: &str, size: usize) -> Aggregations {
++    serde_json::from_value(json!({
++        "prices":{"terms":{"field":field,"order":{"_key":order},"size":size}}
++    }))
++    .unwrap()
++}
++
++// Keep the order and exact JSON types of keys and counts, ignoring unrelated metadata.
++fn keys_and_counts(result: Json) -> Json {
++    let buckets = result["prices"]["buckets"].as_array().unwrap();
++    Json::Array(
++        buckets
++            .iter()
++            .map(|b| json!([b["key"], b["doc_count"]]))
++            .collect(),
++    )
++}
++
++fn terms(s: &Searcher, field: &str, order: &str, size: usize) -> Json {
++    let aggs = AggregationCollector::from_aggs(request(field, order, size), Default::default());
++    let result = s.search(&AllQuery, &aggs).unwrap();
++    keys_and_counts(serde_json::to_value(result).unwrap())
++}
++
++fn all_buckets() -> Json {
++    json!([
++        [MIN, 1],
++        ["-10.00", 2],
++        ["-2.50", 2],
++        ["-0.01", 1],
++        ["0.00", 1],
++        ["2.50", 2],
++        ["10.00", 2],
++        [CENT, 1],
++        [NEXT, 1],
++        [MAX, 1]
++    ])
++}
++
++#[test]
++fn terms_count_documents_and_order_before_truncating() {
++    let s = fixture();
++    for field in ["price", "column"] {
++        ::std::assert_eq!(terms(&s, field, "asc", 20), all_buckets());
++        ::std::assert_eq!(
++            terms(&s, field, "asc", 3),
++            json!([[MIN, 1], ["-10.00", 2], ["-2.50", 2]])
++        );
++        ::std::assert_eq!(
++            terms(&s, field, "desc", 4),
++            json!([[MAX, 1], [NEXT, 1], [CENT, 1], ["10.00", 2]])
++        );
++    }
++    crate::edges::decimal_terms_follow_every_order();
++    record_completion("terms_count_documents_and_order_before_truncating");
++}
++
++#[test]
++fn distributed_terms_combine_equal_decimals_not_local_ordinals() {
++    let request = request("column", "asc", 20);
++    let collector = DistributedAggregationCollector::from_aggs(request.clone(), Default::default());
++    let shard = |ids| {
++        let index = Index::create_in_ram(prices());
++        populate(&index, ids);
++        searcher(&index).search(&AllQuery, &collector).unwrap()
++    };
++    let mut first = shard(0..5);
++    first.merge_fruits(shard(5..ROWS.len())).unwrap();
++    let result = first
++        .into_final_result(request, Default::default())
++        .unwrap();
++    ::std::assert_eq!(
++        keys_and_counts(serde_json::to_value(result).unwrap()),
++        all_buckets()
++    );
++    record_completion("distributed_terms_combine_equal_decimals_not_local_ordinals");
++}
++
++#[test]
++fn reopen_preserves_different_scales_on_the_same_document() {
++    let mut b = Schema::builder();
++    b.add_u64_field("id", STORED);
++    b.add_decimal_field("lot", 0, INDEXED | STORED | FAST);
++    b.add_decimal_field("rate", 38, INDEXED | STORED | FAST);
++    b.add_decimal_field("fee", 4, INDEXED | STORED | FAST);
++    let dir = tempfile::tempdir().unwrap();
++    {
++        let index = Index::create_in_dir(dir.path(), b.build()).unwrap();
++        let mut w = writer(&index);
++        let raw = json!({"id":1,"lot":"-02.00","rate":TICK,"fee":"3.1"});
++        w.add_document(parse_doc(&index.schema(), raw)).unwrap();
++        w.commit().unwrap();
++        w.wait_merging_threads().unwrap();
++    }
++    let index = Index::open_in_dir(dir.path()).unwrap();
++    let s = searcher(&index);
++    check(&s, "lot:-2", &[1]);
++    check(&s, &::std::format!("rate:{TICK}"), &[1]);
++    check(&s, "rate:0", &[]);
++    check(&s, "fee:[3.1000 TO 3.1000]", &[1]);
++    let addr = s
++        .search(&AllQuery, &DocSetCollector)
++        .unwrap()
++        .into_iter()
++        .next()
++        .unwrap();
++    let doc = stored(&s, addr);
++    let json = as_json(s.schema(), &doc);
++    ::std::assert_eq!(
++        json,
++        json!({"id":[1],"lot":["-2"],"rate":[TICK],"fee":["3.1000"]})
++    );
++    let fast = s.segment_reader(addr.segment_ord).fast_fields();
++    for (field, units, key) in [
++        ("lot", -2, "-2"),
++        ("rate", 1, TICK),
++        ("fee", 31000, "3.1000"),
++    ] {
++        ::std::assert_eq!(fast.decimal(field).unwrap().first(addr.doc_id), Some(units));
++        ::std::assert_eq!(terms(&s, field, "asc", 5), json!([[key, 1]]));
++        let top = TopDocs::with_limit(1).order_by((SortByErasedType::for_field(field), Order::Asc));
++        let hit = s.search(&AllQuery, &top).unwrap().pop().unwrap();
++        ::std::assert_eq!((&hit.0).as_decimal().unwrap().to_string(), key);
++    }
++    record_completion("reopen_preserves_different_scales_on_the_same_document");
++}
++
++#[test]
++fn delete_by_decimal_then_merge_and_reopen() {
++    let dir = tempfile::tempdir().unwrap();
++    let check_remaining = |s: &Searcher| {
++        verify_live_rows(s, &[0, 1, 3, 4, 5, 6, 8, 9, 10]);
++        check(s, "post:-10", &[]);
++        check(s, "price:-2.50", &[10]);
++        check(s, "column:[-10 TO -2.5]", &[10]);
++        check(s, "post:[-10 TO -2.5]", &[10]);
++        check(s, &::std::format!("price:{{{CENT} TO {NEXT}]"), &[3]);
++        ::std::assert_eq!(
++            sorted_ids(s, "price", Order::Asc, 20),
++            [6, 10, 4, 5, 9, 8, 3, 1, 0]
++        );
++        ::std::assert_eq!(
++            terms(s, "column", "asc", 20),
++            json!([
++                [MIN, 1],
++                ["-2.50", 1],
++                ["-0.01", 1],
++                ["0.00", 1],
++                ["2.50", 1],
++                ["10.00", 2],
++                [CENT, 1],
++                [NEXT, 1],
++                [MAX, 1]
++            ])
++        );
++    };
++    {
++        let index = Index::create_in_dir(dir.path(), prices()).unwrap();
++        populate(&index, 0..ROWS.len());
++        let mut w = writer(&index);
++        w.delete_term(cents(&searcher(&index), "price", "-010.000"));
++        w.commit().unwrap();
++        check_remaining(&searcher(&index));
++        let segments = index.searchable_segment_ids().unwrap();
++        ::std::assert!(segments.len() > 1);
++        w.merge(&segments).wait().unwrap();
++        w.wait_merging_threads().unwrap();
++    }
++    let index = Index::open_in_dir(dir.path()).unwrap();
++    ::std::assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
++    check_remaining(&searcher(&index));
++    record_completion("delete_by_decimal_then_merge_and_reopen");
++}
++
++// A subprocess must finish its assertions. Its exit code alone is insufficient.
++fn record_completion(name: &str) {
++    if let Some(folder) = std::env::var_os("DECIMAL_CLIENT") {
++        let file = std::path::PathBuf::from(folder).join(name.replace("::", "_"));
++        std::fs::write(file, name).unwrap();
++    }
++}
++
++fn check_fast_writes() {
++    use tantivy::fastfield::FastFieldsWriter;
++    use tantivy::tokenizer::TokenizerManager;
++
++    let schema = prices();
++    let column = schema.get_field("column").unwrap();
++    for (raw, scale, valid) in [
++        ("1.10", 2, true),
++        ("1.001", 3, false),
++        ("1.100", 3, false),
++        ("1.1", 1, false),
++    ] {
++        let mut fields =
++            FastFieldsWriter::from_schema_and_tokenizer_manager(&schema, TokenizerManager::new())
++                .unwrap();
++        let mut doc = TantivyDocument::default();
++        doc.add_decimal(column, Decimal::parse(raw, scale).unwrap());
++        let written = fields.add_document(&doc).is_ok()
++            && fields.serialize(&mut ::std::io::sink(), None).is_ok();
++        ::std::assert_eq!(written, valid, "{raw}");
++    }
++
++    // A bad later value must not leave earlier fields in the next row.
++    let mut b = Schema::builder();
++    let tag = b.add_u64_field("tag", FAST);
++    let price = b.add_decimal_field("price", 2, FAST);
++    let schema = b.build();
++    let mut bad = TantivyDocument::default();
++    bad.add_u64(tag, 41);
++    bad.add_decimal(price, Decimal::parse("1.00", 2).unwrap());
++    bad.add_decimal(price, Decimal::parse("1.100", 3).unwrap());
++    let mut good = TantivyDocument::default();
++    good.add_u64(tag, 42);
++    good.add_decimal(price, Decimal::parse("2.00", 2).unwrap());
++    let mut fields =
++        FastFieldsWriter::from_schema_and_tokenizer_manager(&schema, TokenizerManager::new())
++            .unwrap();
++    let mut first = TantivyDocument::default();
++    first.add_u64(tag, 40);
++    first.add_decimal(price, Decimal::parse("0.99", 2).unwrap());
++    fields.add_document(&first).unwrap();
++    ::std::assert!(fields.add_document(&bad).is_err());
++    fields.add_document(&good).unwrap();
++    let mut bytes = Vec::new();
++    fields.serialize(&mut bytes, None).unwrap();
++    let reader = tantivy::columnar::ColumnarReader::open(bytes).unwrap();
++    ::std::assert_eq!(reader.num_docs(), 2);
++    let tags = reader.read_columns("tag").unwrap();
++    ::std::assert_eq!(tags.len(), 1);
++    let tag_values = tags[0].open_u64_lenient().unwrap().unwrap();
++    ::std::assert_eq!(tag_values.values_for_doc(0).collect::<Vec<_>>(), [40]);
++    ::std::assert_eq!(tag_values.values_for_doc(1).collect::<Vec<_>>(), [42]);
++
++    // The asynchronous index writer may defer rejection until commit.
++    let index = Index::create_in_ram(schema);
++    let mut w = writer(&index);
++    ::std::assert!(w.add_document(bad).and_then(|_| w.commit()).is_err());
++    w.rollback().unwrap();
++    w.add_document(good).unwrap();
++    w.commit().unwrap();
++    let s = searcher(&index);
++    ::std::assert_eq!(s.num_docs(), 1);
++    let fast = s.segment_reader(0).fast_fields();
++    let prices = fast.decimal("price").unwrap();
++    ::std::assert_eq!(prices.values_for_doc(0).collect::<Vec<_>>(), [200]);
++}
++
++fn check_typed_queries() {
++    use std::ops::Bound::Unbounded;
++
++    use tantivy::query::{FastFieldRangeQuery, InvertedIndexRangeQuery, TermSetQuery};
++    let schema = prices();
++    let price = schema.get_field("price").unwrap();
++    let index = Index::create_in_ram(schema);
++    let empty = searcher(&index);
++    let s = fixture();
++    // Text may have extra zeros. A typed value carries its own scale.
++    for (raw, low, scale) in [
++        ("1.001", "0.001", 3),
++        ("1.100", "0.100", 3),
++        ("1.1", "0.1", 1),
++    ] {
++        let amount = Decimal::parse(raw, scale).unwrap();
++        let term = Term::from_field_decimal(price, amount);
++        let exact = TermQuery::new(term.clone(), IndexRecordOption::Basic);
++        let group = TermSetQuery::new([term.clone(), cents(&empty, "price", "1")]);
++        let range = RangeQuery::new(Unbounded, Included(term.clone()));
++        let fast = FastFieldRangeQuery::new(Included(term), Unbounded);
++        for query in [&exact as &dyn Query, &group, &range, &fast] {
++            for view in [&empty, &s] {
++                ::std::assert!(view.search(query, &DocSetCollector).is_err(), "{query:?}");
++            }
++        }
++
++        for field in ["post", "column", "price"] {
++            let f = s.schema().get_field(field).unwrap();
++            let lower = cents(&s, field, "0");
++            let upper = cents(&s, field, "10");
++            let bad_low = Term::from_field_decimal(f, Decimal::parse(low, scale).unwrap());
++            let bad_high = Term::from_field_decimal(f, Decimal::parse(raw, scale).unwrap());
++            // Vary just one endpoint at a time, keeping the opposite bound valid.
++            use std::ops::Bound;
++            let check_range = |make: fn(Bound<Term>, Bound<Term>) -> Box<dyn Query>| {
++                for (lo, hi, expected) in [
++                    (
++                        Included(lower.clone()),
++                        Included(upper.clone()),
++                        &[3, 5, 7, 9, 10][..],
++                    ),
++                    (
++                        Excluded(lower.clone()),
++                        Excluded(upper.clone()),
++                        &[3, 7][..],
++                    ),
++                ] {
++                    let good = make(lo, hi);
++                    ::std::assert_eq!(matches(&s, &*good), expected);
++                    ::std::assert!(matches(&empty, &*good).is_empty());
++                }
++                for bad in [
++                    make(Included(bad_low.clone()), Included(upper.clone())),
++                    make(Included(lower.clone()), Included(bad_high.clone())),
++                    make(Excluded(bad_low.clone()), Included(upper.clone())),
++                    make(Included(lower.clone()), Excluded(bad_high.clone())),
++                ] {
++                    for view in [&empty, &s] {
++                        ::std::assert!(view.search(&*bad, &DocSetCollector).is_err(), "{bad:?}");
++                    }
++                }
++            };
++            check_range(|a, b| Box::new(RangeQuery::new(a, b)));
++            if field != "column" {
++                check_range(|a, b| Box::new(InvertedIndexRangeQuery::new(a, b)));
++            }
++            if field != "post" {
++                check_range(|a, b| Box::new(FastFieldRangeQuery::new(a, b)));
++            }
++        }
++    }
++}
++
++fn check_document_writes() {
++    let mut b = Schema::builder();
++    let archived = b.add_decimal_field("archived", 2, STORED);
++    let store_only = b.build();
++    let index = Index::create_in_ram(store_only.clone());
++    let mut w = writer(&index);
++    let mut doc = TantivyDocument::default();
++    doc.add_decimal(archived, Decimal::parse("1.1", 2).unwrap());
++    w.add_document(doc).unwrap();
++    w.commit().unwrap();
++    w.wait_merging_threads().unwrap();
++    let stored_view = searcher(&index);
++    let addr = stored_view
++        .search(&AllQuery, &DocSetCollector)
++        .unwrap()
++        .into_iter()
++        .next()
++        .unwrap();
++    ::std::assert_eq!(
++        as_json(&store_only, &stored(&stored_view, addr)),
++        json!({"archived":["1.10"]})
++    );
++    for (raw, scale) in [("1.001", 3), ("1.100", 3), ("1.1", 1)] {
++        for field in ["price", "post", "column", "archived"] {
++            let destination = Index::create_in_ram(if field == "archived" {
++                store_only.clone()
++            } else {
++                prices()
++            });
++            let mut doc = TantivyDocument::default();
++            doc.add_decimal(
++                destination.schema().get_field(field).unwrap(),
++                Decimal::parse(raw, scale).unwrap(),
++            );
++            let mut w = writer(&destination);
++            ::std::assert!(
++                w.add_document(doc).and_then(|_| w.commit()).is_err(),
++                "{field} {raw}"
++            );
++        }
++    }
++}
++
++#[test]
++fn typed_prices_must_fit_the_destination_scale() {
++    check_typed_queries();
++    check_document_writes();
++    check_fast_writes();
++    record_completion("typed_prices_must_fit_the_destination_scale");
++}
+diff --git a/tests/decimal_cases_0a499e/paging.rs b/tests/decimal_cases_0a499e/paging.rs
+new file mode 100644
+index 0000000..1347c04
+--- /dev/null
++++ b/tests/decimal_cases_0a499e/paging.rs
+@@ -0,0 +1,257 @@
++use tantivy::schema::STRING;
++
++use super::*;
++
++fn offers() -> Searcher {
++    let mut b = Schema::builder();
++    b.add_decimal_field("price", 2, FAST);
++    b.add_decimal_field("fee", 4, FAST);
++    b.add_text_field("sku", STRING | FAST);
++    let schema = b.build();
++    let index = Index::create_in_ram(schema.clone());
++    let mut w = writer(&index);
++    for batch in [
++        [
++            ("-10", "1.125", "a"),
++            ("2", "1.125", "a"),
++            (NEXT, "0", "b"),
++            ("-0", "1.1", "b"),
++        ],
++        [
++            (CENT, "-0.2", "b"),
++            ("-2.50", "1.15", "a"),
++            ("2", "2.00", "b"),
++            ("02.0", "1.125", "a"),
++        ],
++        [
++            ("10", "1.1234", "a"),
++            ("2", "-4.0001", "c"),
++            (MAX, "0.5", "a"),
++            (MIN, "-1", "c"),
++        ],
++    ] {
++        for (price, fee, sku) in batch {
++            let doc = json!({"price":price, "fee":fee, "sku":sku});
++            w.add_document(parse_doc(&schema, doc)).unwrap();
++        }
++        w.commit().unwrap();
++    }
++    w.wait_merging_threads().unwrap();
++    searcher(&index)
++}
++
++fn page(s: &Searcher, sources: &Json, size: usize, after: Option<Json>) -> Json {
++    let mut params = json!({"sources":sources,"size":size});
++    if let Some(cursor) = after {
++        params["after"] = cursor;
++    }
++    let request: Aggregations =
++        serde_json::from_value(json!({"offers":{"composite":params}})).unwrap();
++    let agg = AggregationCollector::from_aggs(request, Default::default());
++    let result = s.search(&AllQuery, &agg).unwrap();
++    serde_json::to_value(result).unwrap()["offers"].clone()
++}
++
++fn price_source(order: &str) -> Json {
++    json!([{"p":{"terms":{"field":"price", "order":order}}}])
++}
++
++#[test]
++fn page_by_exact_price_in_both_directions() {
++    let s = offers();
++    let mut ordered = [
++        MIN, "-10.00", "-2.50", "0.00", "2.00", "10.00", CENT, NEXT, MAX,
++    ];
++    for order in ["asc", "desc"] {
++        if order == "desc" {
++            ordered.reverse();
++        }
++        let sources = price_source(order);
++        for size in [1, 4] {
++            let mut after = None;
++            for chunk in ordered.chunks(size) {
++                let result = page(&s, &sources, size, after);
++                let expected: Vec<_> = chunk
++                    .iter()
++                    .map(|&price| {
++                        let count = if price == "2.00" { 4 } else { 1 };
++                        json!({"key":{"p":price},"doc_count":count})
++                    })
++                    .collect();
++                ::std::assert_eq!(result["buckets"], json!(expected), "{order}, size {size}");
++                let last = chunk.last().unwrap();
++                ::std::assert_eq!(
++                    result["after_key"],
++                    json!({"p": ::std::format!("decimal:{last}")})
++                );
++                after = Some(result["after_key"].clone());
++            }
++            ::std::assert_eq!(page(&s, &sources, size, after)["buckets"], json!([]));
++        }
++    }
++    record_completion("paging::page_by_exact_price_in_both_directions");
++}
++
++#[test]
++fn resume_from_a_price_between_buckets_or_equivalent_to_an_existing_key() {
++    let s = offers();
++    for (order, price, next) in [
++        ("asc", "-3.00", "-2.50"),
++        ("desc", "-3.00", "-10.00"),
++        ("asc", "002.000", "10.00"),
++        ("desc", "2", "0.00"),
++        ("asc", "18446744073709551616.00", CENT),
++        ("desc", "18446744073709551616.03", NEXT),
++    ] {
++        let after = json!({"p": ::std::format!("decimal:{price}")});
++        let result = page(&s, &price_source(order), 1, Some(after));
++        ::std::assert_eq!(
++            result["buckets"][0]["key"],
++            json!({"p":next}),
++            "{order} from {price}"
++        );
++    }
++    record_completion(
++        "paging::resume_from_a_price_between_buckets_or_equivalent_to_an_existing_key",
++    );
++}
++
++#[test]
++fn composite_cursor_uses_each_source_scale_and_direction() {
++    let s = offers();
++    let sources = json!([
++        {"p":{"terms":{"field":"price","order":"asc"}}},
++        {"f":{"terms":{"field":"fee","order":"desc"}}},
++    ]);
++    let after = json!({"p":"decimal:2.00", "f":"decimal:1.5000"});
++    let result = page(&s, &sources, 2, Some(after));
++    ::std::assert_eq!(
++        result["buckets"],
++        json!([
++            {"key":{"p":"2.00","f":"1.1250"},"doc_count":2},
++            {"key":{"p":"2.00","f":"-4.0001"},"doc_count":1},
++        ])
++    );
++    ::std::assert_eq!(
++        result["after_key"],
++        json!({"p":"decimal:2.00","f":"decimal:-4.0001"})
++    );
++    let next = page(&s, &sources, 2, Some(result["after_key"].clone()));
++    ::std::assert_eq!(
++        next["buckets"],
++        json!([
++            {"key":{"p":"10.00","f":"1.1234"},"doc_count":1},
++            {"key":{"p":CENT,"f":"-0.2000"},"doc_count":1},
++        ])
++    );
++    crate::edges::composite_sources_count_each_document_once();
++    record_completion("paging::composite_cursor_uses_each_source_scale_and_direction");
++}
++
++#[test]
++fn decimal_cursor_resets_when_the_leading_string_key_changes() {
++    let s = offers();
++    let sources = json!([
++        {"item":{"terms":{"field":"sku"}}},
++        {"p":{"terms":{"field":"price","order":"desc"}}},
++    ]);
++    let after = json!({"item":"str:a", "p":"decimal:2.00"});
++    let result = page(&s, &sources, 4, Some(after));
++    ::std::assert_eq!(
++        result["buckets"],
++        json!([
++            {"key":{"item":"a","p":"-2.50"},"doc_count":1},
++            {"key":{"item":"a","p":"-10.00"},"doc_count":1},
++            {"key":{"item":"b","p":NEXT},"doc_count":1},
++            {"key":{"item":"b","p":CENT},"doc_count":1},
++        ])
++    );
++    ::std::assert_eq!(
++        result["after_key"],
++        json!({"item":"str:b", "p": ::std::format!("decimal:{CENT}")})
++    );
++    record_completion("paging::decimal_cursor_resets_when_the_leading_string_key_changes");
++}
++
++#[test]
++fn composite_cursor_rejects_inexact_or_invalid_prices() {
++    let s = offers();
++    // The price scale is two. Extra trailing zeroes are exact, but silently
++    // rounding or truncating a fractional cent would change the cursor.
++    for cursor in [
++        "decimal:2.001",
++        "decimal:-0.009",
++        "decimal:1e2",
++        "decimal:99999999999999999999999999999999999999",
++    ] {
++        let req = json!({"offers":{"composite":{
++            "sources":price_source("asc"), "size":2, "after":{"p":cursor}
++        }}});
++        // A malformed literal can be rejected while decoding the request.
++        // A scale mismatch may only be known when the field is resolved.
++        if let Ok(parsed) = serde_json::from_value::<Aggregations>(req) {
++            let collector = AggregationCollector::from_aggs(parsed, Default::default());
++            ::std::assert!(s.search(&AllQuery, &collector).is_err(), "{cursor}");
++        }
++    }
++    record_completion("paging::composite_cursor_rejects_inexact_or_invalid_prices");
++}
++
++#[test]
++fn composite_missing_price_cursor_roundtrips() {
++    use super::reports::{distributed, rows};
++    let a = rows(2, &[&[], &[MIN], &["1.2"]], true);
++    let b = rows(2, &[&["-10"], &[], &["1.20"]], true);
++    let together = rows(2, &[&[], &[MIN], &["1.2"], &["-10"], &[], &["1.20"]], true);
++
++    for (order, placement, null_first) in [
++        ("asc", None, true),
++        ("desc", None, false),
++        ("asc", Some("last"), false),
++        ("desc", Some("first"), true),
++    ] {
++        let mut terms = json!({"field":"amount","order":order,"missing_bucket":true});
++        if let Some(side) = placement {
++            terms["missing_order"] = json!(side);
++        }
++        let sources = json!([{"p":{"terms":terms}}]);
++        let mut prices = ::std::vec![(Some(MIN), 1), (Some("-10.00"), 1), (Some("1.20"), 2)];
++        if order == "desc" {
++            prices.reverse();
++        }
++        prices.insert(if null_first { 0 } else { prices.len() }, (None, 2));
++        let mut after = None;
++        for (price, count) in prices {
++            let local = page(&together, &sources, 1, after.clone());
++            let mut params = json!({"sources":sources, "size":1});
++            if let Some(cursor) = after {
++                params["after"] = cursor;
++            }
++            let merged = distributed(&json!({"offers":{"composite":params}}), &[&a, &b]);
++            let key = price.map_or_else(
++                || "null:".to_owned(),
++                |value| ::std::format!("decimal:{value}"),
++            );
++            for result in [&local, &merged["offers"]] {
++                ::std::assert_eq!(
++                    result["buckets"],
++                    json!([{"key":{"p":price},"doc_count":count}])
++                );
++                ::std::assert_eq!(result["after_key"], json!({"p":key}));
++            }
++            after = Some(local["after_key"].clone());
++        }
++        ::std::assert_eq!(page(&together, &sources, 1, after)["buckets"], json!([]));
++    }
++    let default_sources = json!([{"p":{"terms":{"field":"amount"}}}]);
++    let ordinary = page(&together, &default_sources, 10, None);
++    ::std::assert_eq!(ordinary["buckets"].as_array().unwrap().len(), 3);
++    let disabled = json!({"offers":{"composite":{
++        "sources":default_sources, "size":1, "after":{"p":"null:"}
++    }}});
++    if let Ok(req) = serde_json::from_value::<Aggregations>(disabled) {
++        let collector = AggregationCollector::from_aggs(req, Default::default());
++        ::std::assert!(together.search(&AllQuery, &collector).is_err());
++    }
++    record_completion("paging::composite_missing_price_cursor_roundtrips");
++}
+diff --git a/tests/decimal_cases_0a499e/reports.rs b/tests/decimal_cases_0a499e/reports.rs
+new file mode 100644
+index 0000000..6fd0332
+--- /dev/null
++++ b/tests/decimal_cases_0a499e/reports.rs
+@@ -0,0 +1,832 @@
++use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
++use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard};
++
++use super::*;
++
++// Each inner slice is one document, and every commit creates a distinct segment.
++pub(super) fn rows(scale: u8, data: &[&[&str]], merge: bool) -> Searcher {
++    let mut b = Schema::builder();
++    b.add_decimal_field("amount", scale, FAST);
++    b.add_u64_field("id", INDEXED);
++    let schema = b.build();
++    let index = Index::create_in_ram(schema.clone());
++    let mut w = writer(&index);
++    for (id, values) in data.iter().enumerate() {
++        let mut doc = json!({"id":id});
++        if !values.is_empty() {
++            doc["amount"] = json!(values);
++        }
++        w.add_document(parse_doc(&schema, doc)).unwrap();
++        w.commit().unwrap();
++    }
++    if merge {
++        w.merge(&index.searchable_segment_ids().unwrap())
++            .wait()
++            .unwrap();
++    }
++    w.wait_merging_threads().unwrap();
++    searcher(&index)
++}
++
++fn aggregate(s: &Searcher, req: &Json, query: &dyn Query) -> Json {
++    let parsed: Aggregations = serde_json::from_value(req.clone()).unwrap();
++    let agg = AggregationCollector::from_aggs(parsed, Default::default());
++    serde_json::to_value(s.search(query, &agg).unwrap()).unwrap()
++}
++
++// The wire format used in Tantivy's own distributed aggregation round trips.
++pub(super) fn distributed(req: &Json, shards: &[&Searcher]) -> Json {
++    let parsed: Aggregations = serde_json::from_value(req.clone()).unwrap();
++    let agg = DistributedAggregationCollector::from_aggs(parsed.clone(), Default::default());
++    let mut pieces = shards.iter().map(|s| {
++        let partial = s.search(&AllQuery, &agg).unwrap();
++        let bytes = postcard::to_allocvec(&partial).unwrap();
++        postcard::from_bytes::<IntermediateAggregationResults>(&bytes).unwrap()
++    });
++    let mut result = pieces.next().unwrap();
++    for partial in pieces {
++        result.merge_fruits(partial).unwrap();
++    }
++    let final_result = result
++        .into_final_result(parsed, Default::default())
++        .unwrap();
++    serde_json::to_value(final_result).unwrap()
++}
++
++fn stats_req() -> Json {
++    json!({"s":{"decimal_stats":{"field":"amount"}}})
++}
++
++fn summary(stats: &Json) -> Json {
++    let fields = ["count", "sum", "min", "max", "avg"];
++    Json::Array(
++        fields
++            .iter()
++            .map(|name| stats.get(*name).unwrap().clone())
++            .collect(),
++    )
++}
++
++#[test]
++fn stats_include_every_occurrence_and_ignore_missing() {
++    let s = rows(2, &[&["-1", "3", "3.00"], &[], &["0", "-0", "0.01"]], false);
++    let req = stats_req();
++    let result = aggregate(&s, &req, &AllQuery);
++    ::std::assert_eq!(
++        summary(&result["s"]),
++        json!([6, "5.01", "-1.00", "3.00", "0.84"])
++    );
++    let id = s.schema().get_field("id").unwrap();
++    for number in [1, 99] {
++        let query = TermQuery::new(Term::from_field_u64(id, number), IndexRecordOption::Basic);
++        let result = aggregate(&s, &req, &query);
++        ::std::assert_eq!(summary(&result["s"]), json!([0, "0.00", null, null, null]));
++    }
++    crate::edges::missing_price_counts_once_per_document();
++    record_completion("reports::stats_include_every_occurrence_and_ignore_missing");
++}
++
++#[test]
++fn half_even_average_at_field_scale() {
++    for (scale, a, b, expected) in [
++        (2, "1.00", "1.01", "1.00"),
++        (2, "1.01", "1.02", "1.02"),
++        (2, "-1.00", "-1.01", "-1.00"),
++        (2, "-1.01", "-1.02", "-1.02"),
++        (2, "0", "-0.01", "0.00"),
++        (0, "5", "6", "6"),
++        (4, "0.9999", "1", "1.0000"),
++    ] {
++        let s = rows(scale, &[&[a], &[b]], false);
++        let result = aggregate(&s, &stats_req(), &AllQuery);
++        ::std::assert_eq!(result["s"]["avg"], expected, "{a}, {b} at scale {scale}");
++    }
++    let s = rows(2, &[&["0", "-0.01", "-0.01"]], false);
++    let result = aggregate(&s, &stats_req(), &AllQuery);
++    ::std::assert_eq!(result["s"]["avg"], "-0.01");
++    record_completion("reports::half_even_average_at_field_scale");
++}
++
++#[test]
++fn distributed_average_rounds_once_after_merging_counts() {
++    let first = rows(2, &[&["0", "0.01"]], false);
++    let second = rows(2, &[&["0.01"]], false);
++    let result = distributed(&stats_req(), &[&first, &second]);
++    ::std::assert_eq!(
++        summary(&result["s"]),
++        json!([3, "0.02", "0.00", "0.01", "0.01"])
++    );
++    record_completion("reports::distributed_average_rounds_once_after_merging_counts");
++}
++
++#[test]
++fn extreme_totals_survive_cancellation_and_distributed_serialization() {
++    // Four maximum coefficients exceed even an unsigned 128-bit accumulator.
++    let gains = [MAX; 4];
++    let losses = [MIN; 4];
++    let pos = rows(2, &[&gains], false);
++    let neg = rows(2, &[&losses], false);
++    let change = rows(2, &[&["0.06"]], false);
++    let req = stats_req();
++    let total = "3999999999999999999999999999999999999.96";
++    for (s, sum, price) in [
++        (&pos, total.to_owned(), MAX),
++        (&neg, ::std::format!("-{total}"), MIN),
++    ] {
++        for result in [aggregate(s, &req, &AllQuery), distributed(&req, &[s])] {
++            ::std::assert_eq!(summary(&result["s"]), json!([4, sum, price, price, price]));
++        }
++    }
++    let result = distributed(&req, &[&pos, &change, &neg]);
++    ::std::assert_eq!(summary(&result["s"]), json!([9, "0.06", MIN, MAX, "0.01"]));
++    let s = rows(2, &[&gains, &losses, &["0.06"]], true);
++    ::std::assert_eq!(
++        summary(&aggregate(&s, &req, &AllQuery)["s"]),
++        summary(&result["s"])
++    );
++    record_completion("reports::extreme_totals_survive_cancellation_and_distributed_serialization");
++}
++
++fn histogram(s: &Searcher, params: Json) -> Json {
++    let req = json!({"prices":{"decimal_histogram":params}});
++    keys_and_counts(aggregate(s, &req, &AllQuery))
++}
++
++#[test]
++fn histogram_fills_global_gaps_and_filters_by_documents_not_occurrences() {
++    let s = rows(
++        2,
++        &[
++            &["-10.01", "-10", "-0.01", "0", "0.00", "4.90"],
++            &["4.9", "4.90"],
++            &["15"],
++            &[],
++        ],
++        false,
++    );
++    let mut params = json!({"field":"amount","interval":"5"});
++    ::std::assert_eq!(
++        histogram(&s, params.clone()),
++        json!([
++            ["-15.00", 1],
++            ["-10.00", 1],
++            ["-5.00", 1],
++            ["0.00", 2],
++            ["5.00", 0],
++            ["10.00", 0],
++            ["15.00", 1]
++        ])
++    );
++    params["min_doc_count"] = json!(1);
++    ::std::assert_eq!(
++        histogram(&s, params.clone()),
++        json!([
++            ["-15.00", 1],
++            ["-10.00", 1],
++            ["-5.00", 1],
++            ["0.00", 2],
++            ["15.00", 1]
++        ])
++    );
++    params["min_doc_count"] = json!(2);
++    ::std::assert_eq!(histogram(&s, params), json!([["0.00", 2]]));
++    crate::edges::histograms_stay_within_parents_and_skip_wide_gaps();
++    record_completion(
++        "reports::histogram_fills_global_gaps_and_filters_by_documents_not_occurrences",
++    );
++}
++
++#[test]
++fn histogram_uses_exact_floor_relative_to_the_offset() {
++    let s = rows(
++        2,
++        &[
++            &["-1.16", "-1.15", "-1.14"],
++            &["-0.66", "-0.65"],
++            &["-0.16", "-0.15", "-0.14", "0.35"],
++            &["0.34"],
++        ],
++        false,
++    );
++    for (interval, offset) in [
++        ("0.50", "-0.15"),
++        ("0.50", "0.35"),
++        ("0.500", "-0.15"),
++        ("0.50", "-0.150"),
++        ("0.500", "-0.150"),
++    ] {
++        let params = json!({"field":"amount","interval":interval,"offset":offset});
++        ::std::assert_eq!(
++            histogram(&s, params),
++            json!([
++                ["-1.65", 1],
++                ["-1.15", 2],
++                ["-0.65", 2],
++                ["-0.15", 2],
++                ["0.35", 1]
++            ])
++        );
++    }
++    let s = rows(2, &[&[CENT, NEXT]], false);
++    let params = json!({"field":"amount","interval":"0.01"});
++    ::std::assert_eq!(histogram(&s, params), json!([[CENT, 1], [NEXT, 1]]));
++    let spaced = rows(2, &[&["0.50"], &["3.50"]], false);
++    let shifted = json!({"field":"amount","interval":"1","offset":"0.25"});
++    ::std::assert_eq!(
++        histogram(&spaced, shifted),
++        json!([["0.25", 1], ["1.25", 0], ["2.25", 0], ["3.25", 1]])
++    );
++    record_completion("reports::histogram_uses_exact_floor_relative_to_the_offset");
++}
++
++#[test]
++fn histogram_origin_and_bucket_math_can_exceed_the_field_width() {
++    // In cents, M = 10^38 - 1. floor(2M / (M-1)) = 2, floor(-2M / (M-1)) = -3.
++    let step = "999999999999999999999999999999999999.98";
++    for (amount, offset, key) in [
++        (MAX, MIN, "999999999999999999999999999999999999.97"),
++        (MIN, MAX, "-1999999999999999999999999999999999999.95"),
++    ] {
++        let s = rows(2, &[&[amount]], false);
++        let params = json!({"field":"amount","interval":step,"offset":offset});
++        ::std::assert_eq!(histogram(&s, params), json!([[key, 1]]));
++    }
++    record_completion("reports::histogram_origin_and_bucket_math_can_exceed_the_field_width");
++}
++
++#[test]
++fn histogram_rejects_nonpositive_or_inexact_parameters() {
++    let s = rows(2, &[&["2.00"]], false);
++    for (interval, offset) in [
++        (json!("0.00"), json!("0")),
++        (json!("-1"), json!("0")),
++        (json!("0.001"), json!("0")),
++        (json!("1.001"), json!("0")),
++        (json!("1e2"), json!("0")),
++        (json!("1"), json!("1e2")),
++        (json!("1000000000000000000000000000000000000"), json!("0")),
++        (json!("1"), json!("-0.001")),
++        (json!("1"), json!("1000000000000000000000000000000000000")),
++        (json!(1), json!("0")),
++        (json!("1"), json!(0)),
++    ] {
++        let req = json!({"h":{"decimal_histogram":{"field":"amount","interval":interval,"offset":offset}}});
++        if let Ok(parsed) = serde_json::from_value::<Aggregations>(req.clone()) {
++            let collector = AggregationCollector::from_aggs(parsed, Default::default());
++            ::std::assert!(s.search(&AllQuery, &collector).is_err(), "{req}");
++        }
++    }
++    record_completion("reports::histogram_rejects_nonpositive_or_inexact_parameters");
++}
++
++#[test]
++fn filled_histogram_gaps_count_towards_the_bucket_limit() {
++    let s = rows(2, &[&["-1"], &["3"]], false);
++    let run = |limit| {
++        let req = json!({"h":{"decimal_histogram":{"field":"amount","interval":"1"}}});
++        let limits = AggregationLimitsGuard::new(None, Some(limit));
++        let context = AggContextParams::new(limits, s.index().tokenizers().clone());
++        let collector =
++            AggregationCollector::from_aggs(serde_json::from_value(req).unwrap(), context);
++        s.search(&AllQuery, &collector)
++    };
++    ::std::assert!(run(4).is_err());
++    let result = serde_json::to_value(run(5).unwrap()).unwrap();
++    ::std::assert_eq!(result["h"]["buckets"].as_array().unwrap().len(), 5);
++    let local_buckets = &result["h"]["buckets"];
++    // A gap can be invisible to both shards and appear only at finalization.
++    let first = rows(2, &[&["-1"]], false);
++    let last = rows(2, &[&["3"]], false);
++    let request = json!({"h":{"decimal_histogram":{"field":"amount","interval":"1"}}});
++    let req: Aggregations = serde_json::from_value(request).unwrap();
++    let agg = DistributedAggregationCollector::from_aggs(req.clone(), Default::default());
++    for limit in [4, 5] {
++        let mut partial = first.search(&AllQuery, &agg).unwrap();
++        partial
++            .merge_fruits(last.search(&AllQuery, &agg).unwrap())
++            .unwrap();
++        let result =
++            partial.into_final_result(req.clone(), AggregationLimitsGuard::new(None, Some(limit)));
++        if limit == 4 {
++            ::std::assert!(result.is_err());
++        } else {
++            let out = serde_json::to_value(result.unwrap()).unwrap();
++            ::std::assert_eq!(&out["h"]["buckets"], local_buckets);
++        }
++    }
++    record_completion("reports::filled_histogram_gaps_count_towards_the_bucket_limit");
++}
++
++#[test]
++fn nested_stats_see_the_entire_document_once_per_matching_bucket() {
++    let docs: &[&[&str]] = &[
++        &["1", "2.00", "1.20", "1.00"],
++        &["1", "-0.5"],
++        &["2", "2.0"],
++    ];
++    let first = rows(2, &docs[..1], false);
++    let second = rows(2, &docs[1..], false);
++    let merged = rows(2, docs, true);
++    let req = json!({
++        "by_price":{"terms":{"field":"amount","order":{"_key":"asc"}},"aggs":stats_req()},
++        "by_range":{"decimal_histogram":{"field":"amount","interval":"1"},"aggs":stats_req()}
++    });
++    let project = |buckets: &Json| {
++        let list = buckets
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|b| json!([b["key"], b["doc_count"], summary(&b["s"])]))
++            .collect();
++        Json::Array(list)
++    };
++    for result in [
++        aggregate(&merged, &req, &AllQuery),
++        distributed(&req, &[&first, &second]),
++    ] {
++        ::std::assert_eq!(
++            project(&result["by_price"]["buckets"]),
++            json!([
++                ["-0.50", 1, [2, "0.50", "-0.50", "1.00", "0.25"]],
++                ["1.00", 2, [6, "5.70", "-0.50", "2.00", "0.95"]],
++                ["1.20", 1, [4, "5.20", "1.00", "2.00", "1.30"]],
++                ["2.00", 2, [6, "9.20", "1.00", "2.00", "1.53"]]
++            ])
++        );
++        ::std::assert_eq!(
++            project(&result["by_range"]["buckets"]),
++            json!([
++                ["-1.00", 1, [2, "0.50", "-0.50", "1.00", "0.25"]],
++                ["0.00", 0, [0, "0.00", null, null, null]],
++                ["1.00", 2, [6, "5.70", "-0.50", "2.00", "0.95"]],
++                ["2.00", 2, [6, "9.20", "1.00", "2.00", "1.53"]]
++            ])
++        );
++    }
++    // Cross a 64-document collection block in a single segment.
++    let mut b = Schema::builder();
++    b.add_decimal_field("amount", 2, FAST);
++    let index = Index::create_in_ram(b.build());
++    let mut w = writer(&index);
++    for _ in 0..65 {
++        w.add_document(parse_doc(&index.schema(), json!({"amount":["1","1.00"]})))
++            .unwrap();
++    }
++    w.commit().unwrap();
++    let s = searcher(&index);
++    ::std::assert_eq!(s.segment_readers().len(), 1);
++    let mut req = req;
++    req["by_band"] = json!({
++        "decimal_range":{"field":"amount","ranges":[{"key":"one","from":"1","to":"2"}]},
++        "aggs":stats_req()
++    });
++    let result = aggregate(&s, &req, &AllQuery);
++    for (name, key) in [
++        ("by_price", "1.00"),
++        ("by_range", "1.00"),
++        ("by_band", "one"),
++    ] {
++        ::std::assert_eq!(
++            project(&result[name]["buckets"]),
++            json!([[key, 65, [130, "130.00", "1.00", "1.00", "1.00"]]])
++        );
++    }
++    record_completion("reports::nested_stats_see_the_entire_document_once_per_matching_bucket");
++}
++
++#[test]
++fn gap_inside_a_report_keeps_the_nested_sum_at_field_scale() {
++    let amounts: &[&[&str]] = &[&["0"], &["2"]];
++    let a = rows(2, &amounts[..1], false);
++    let b = rows(2, &amounts[1..], false);
++    let merged = rows(2, amounts, true);
++    let req = json!({
++        "grid": {
++            "decimal_histogram":{"field":"amount","interval":"1"},
++            "aggs":{"bands":{
++                "decimal_range":{"field":"amount","ranges":[{"key":"all"}]},
++                "aggs":stats_req()
++            }}
++        }
++    });
++    for result in [
++        aggregate(&merged, &req, &AllQuery),
++        distributed(&req, &[&a, &b]),
++    ] {
++        let edges = result["grid"]["buckets"].as_array().unwrap();
++        ::std::assert_eq!(edges.len(), 3);
++        for (edge, price, count) in [
++            (&edges[0], "0.00", 1),
++            (&edges[1], "1.00", 0),
++            (&edges[2], "2.00", 1),
++        ] {
++            ::std::assert_eq!(edge["key"], price);
++            let band = &edge["bands"]["buckets"][0];
++            ::std::assert_eq!(band["key"], "all");
++            ::std::assert_eq!(band["doc_count"], count);
++            if count == 0 {
++                ::std::assert_eq!(summary(&band["s"]), json!([0, "0.00", null, null, null]));
++            } else {
++                ::std::assert_eq!(summary(&band["s"]), json!([1, price, price, price, price]));
++            }
++        }
++    }
++    record_completion("reports::gap_inside_a_report_keeps_the_nested_sum_at_field_scale");
++}
++
++#[test]
++fn empty_index_keeps_the_declared_scale() {
++    let empty = rows(2, &[], false);
++    let ranges = json!({"prices":{"decimal_range":{"field":"amount","ranges":[
++        {"key":"z","from":"1.000"},{"key":"a","to":"2"}
++    ]}}});
++    for out in [
++        aggregate(&empty, &ranges, &AllQuery),
++        distributed(&ranges, &[&empty, &empty]),
++    ] {
++        ::std::assert_eq!(keys_and_counts(out), json!([["z", 0], ["a", 0]]));
++    }
++    let req = stats_req();
++    let expected = json!([0, "0.00", null, null, null]);
++    let local = aggregate(&empty, &req, &AllQuery);
++    ::std::assert_eq!(summary(&local["s"]), expected);
++    let remote = distributed(&req, &[&empty, &empty]);
++    ::std::assert_eq!(summary(&remote["s"]), expected);
++    let other = rows(2, &[&["1.25"]], false);
++    let mixed = distributed(&req, &[&empty, &other]);
++    ::std::assert_eq!(
++        summary(&mixed["s"]),
++        json!([1, "1.25", "1.25", "1.25", "1.25"])
++    );
++    for (scale, step, zero) in [
++        (0, "1", "0"),
++        (4, "0.0001", "0.0000"),
++        (7, "0.0000001", "0.0000000"),
++        (38, TICK, "0.00000000000000000000000000000000000000"),
++    ] {
++        let empty = rows(scale, &[], false);
++        let expected = json!([0, zero, null, null, null]);
++        for out in [
++            aggregate(&empty, &req, &AllQuery),
++            distributed(&req, &[&empty, &empty]),
++        ] {
++            ::std::assert_eq!(summary(&out["s"]), expected);
++        }
++        // The zero bucket is synthesized between the two observed ticks.
++        let low = ::std::format!("-{step}");
++        let data = rows(scale, &[&[low.as_str()], &[step]], false);
++        let grid = json!({"h":{
++            "decimal_histogram":{"field":"amount","interval":step},
++            "aggs":stats_req()
++        }});
++        for out in [
++            aggregate(&data, &grid, &AllQuery),
++            distributed(&grid, &[&empty, &data]),
++        ] {
++            let gap = &out["h"]["buckets"][1];
++            ::std::assert_eq!(gap["key"], zero);
++            ::std::assert_eq!(gap["doc_count"], 0);
++            ::std::assert_eq!(summary(&gap["s"]), expected);
++        }
++    }
++    crate::edges::empty_index_checks_range_bounds();
++    record_completion("reports::empty_index_keeps_the_declared_scale");
++}
++
++#[test]
++fn empty_shards_preserve_composite_page_order_and_size() {
++    let empty = rows(2, &[], false);
++    let other = rows(2, &[&["1.25", "-0.10", "2.00"]], false);
++    for (order, expected) in [("asc", "-0.10"), ("desc", "2.00")] {
++        let req = json!({"page":{"composite":{
++            "sources":[{"p":{"terms":{"field":"amount","order":order}}}], "size":1
++        }}});
++        for shards in [[&empty, &other], [&other, &empty]] {
++            let out = distributed(&req, &shards);
++            ::std::assert_eq!(
++                out["page"]["buckets"],
++                json!([{"key":{"p":expected},"doc_count":1}])
++            );
++            ::std::assert_eq!(
++                out["page"]["after_key"]["p"],
++                ::std::format!("decimal:{expected}")
++            );
++        }
++    }
++    // A repeated price contributes one document to a composite term.
++    // Its nested stats must still see every value of that document once.
++    let left = rows(2, &[&["1", "-0.20", "1.00"]], false);
++    let right = rows(2, &[&["1.00"], &["1.01"]], false);
++    let req = json!({"page":{
++        "composite":{"sources":[{"p":{"terms":{"field":"amount"}}}],
++                     "size":1,"after":{"p":"decimal:0.000"}},
++        "aggs":stats_req()
++    }});
++    let local = aggregate(&left, &req, &AllQuery);
++    let bucket = &local["page"]["buckets"][0];
++    ::std::assert_eq!(bucket["key"]["p"], "1.00");
++    ::std::assert_eq!(bucket["doc_count"], 1);
++    ::std::assert_eq!(
++        summary(&bucket["s"]),
++        json!([3, "1.80", "-0.20", "1.00", "0.60"])
++    );
++    for shards in [[&empty, &left, &right], [&right, &left, &empty]] {
++        let page = distributed(&req, &shards);
++        let bucket = &page["page"]["buckets"][0];
++        ::std::assert_eq!(page["page"]["after_key"]["p"], "decimal:1.00");
++        ::std::assert_eq!(bucket["key"]["p"], "1.00");
++        ::std::assert_eq!(bucket["doc_count"], 2);
++        ::std::assert_eq!(
++            summary(&bucket["s"]),
++            json!([4, "2.80", "-0.20", "1.00", "0.70"])
++        );
++    }
++    record_completion("reports::empty_shards_preserve_composite_page_order_and_size");
++}
++
++#[test]
++fn empty_index_checks_composite_cursor_scale() {
++    let empty = rows(2, &[], false);
++    let request = |cursor: &str| {
++        json!({"page":{"composite":{
++            "sources":[{"p":{"terms":{"field":"amount"}}}], "size":1, "after":{"p":cursor}
++        }}})
++    };
++    let valid = aggregate(&empty, &request("decimal:2.00"), &AllQuery);
++    ::std::assert_eq!(valid["page"]["buckets"], json!([]));
++    if let Ok(parsed) = serde_json::from_value::<Aggregations>(request("decimal:2.001")) {
++        let collector = AggregationCollector::from_aggs(parsed, Default::default());
++        ::std::assert!(empty.search(&AllQuery, &collector).is_err());
++    }
++    let mut malformed = request("null:123");
++    malformed["page"]["composite"]["sources"][0]["p"]["terms"]["missing_bucket"] = json!(true);
++    if let Ok(parsed) = serde_json::from_value::<Aggregations>(malformed) {
++        let collector = AggregationCollector::from_aggs(parsed, Default::default());
++        let populated = rows(2, &[&["1"]], false);
++        for searcher in [&empty, &populated] {
++            ::std::assert!(searcher.search(&AllQuery, &collector).is_err());
++        }
++    }
++    record_completion("reports::empty_index_checks_composite_cursor_scale");
++}
++
++#[test]
++fn extended_histogram_uses_scale_without_observed_buckets() {
++    let mut b = Schema::builder();
++    b.add_f64_field("score", FAST);
++    b.add_decimal_field("amount", 2, FAST);
++    let index = Index::create_in_ram(b.build());
++    let s = searcher(&index);
++    let req = json!({"h":{"histogram":{
++        "field":"score","interval":1,"min_doc_count":0,
++        "extended_bounds":{"min":0,"max":1}
++    },"aggs":stats_req()}});
++    for out in [aggregate(&s, &req, &AllQuery), distributed(&req, &[&s, &s])] {
++        let buckets = out["h"]["buckets"].as_array().unwrap();
++        ::std::assert_eq!(buckets.len(), 2);
++        for bucket in buckets {
++            ::std::assert_eq!(summary(&bucket["s"]), json!([0, "0.00", null, null, null]));
++        }
++    }
++    let mut w = writer(&index);
++    w.add_document(parse_doc(
++        &index.schema(),
++        json!({"score":0.5,"amount":"1.25"}),
++    ))
++    .unwrap();
++    w.commit().unwrap();
++    w.wait_merging_threads().unwrap();
++    let active = searcher(&index);
++    let mixed = distributed(&req, &[&s, &active]);
++    let buckets = mixed["h"]["buckets"].as_array().unwrap();
++    ::std::assert_eq!(buckets.len(), 2);
++    ::std::assert_eq!(buckets[0]["doc_count"], 1);
++    ::std::assert_eq!(buckets[0]["s"]["sum"], "1.25");
++    ::std::assert_eq!(buckets[1]["s"]["sum"], "0.00");
++    record_completion("reports::extended_histogram_uses_scale_without_observed_buckets");
++}
++
++#[test]
++fn trailing_empty_band_has_an_empty_composite_page() {
++    let one = rows(2, &[&["1.00"]], false);
++    let req = json!({"r":{
++        "decimal_range":{"field":"amount","ranges":[{"key":"all"},{"key":"none","from":"2"}]},
++        "aggs":{"p":{"composite":{"sources":[{"v":{"terms":{"field":"amount"}}}],"size":1}}}
++    }});
++    let result = aggregate(&one, &req, &AllQuery);
++    let buckets = &result["r"]["buckets"];
++    ::std::assert_eq!(buckets[0]["p"]["buckets"][0]["key"]["v"], "1.00");
++    ::std::assert_eq!(buckets[1]["doc_count"], 0);
++    ::std::assert_eq!(buckets[1]["p"]["buckets"], json!([]));
++    let mut filtered = req.clone();
++    filtered["r"]["aggs"] = json!({"matching":{"filter":"*","aggs":req["r"]["aggs"]}});
++    let result = aggregate(&one, &filtered, &AllQuery);
++    let buckets = &result["r"]["buckets"];
++    ::std::assert_eq!(
++        buckets[0]["matching"]["p"]["buckets"][0]["key"]["v"],
++        "1.00"
++    );
++    ::std::assert_eq!(buckets[1]["matching"]["p"]["buckets"], json!([]));
++    record_completion("reports::trailing_empty_band_has_an_empty_composite_page");
++}
++
++#[test]
++fn four_place_quotes_retain_every_tick_across_shards() {
++    let quotes = &["1.2345", "1.2346"][..];
++    let full = rows(4, &[quotes, &["1.2346"]], false);
++    let left = rows(4, &[quotes], false);
++    let right = rows(4, &[&["1.2346"]], false);
++    let req = json!({
++        "prices":{"decimal_histogram":{"field":"amount","interval":"0.0001"}},
++        "bands":{"decimal_range":{"field":"amount","ranges":[
++            {"key":"lower","from":"1.2345","to":"1.2346"}
++        ]}},
++        "best":{"top_hits":{"size":1,"sort":[{"amount":"asc"}],"docvalue_fields":["amount"]}}
++    });
++    for result in [
++        aggregate(&full, &req, &AllQuery),
++        distributed(&req, &[&right, &left]),
++    ] {
++        let band = &result["bands"]["buckets"][0];
++        ::std::assert_eq!(band["key"], json!("lower"));
++        ::std::assert_eq!(band["doc_count"], json!(1));
++        let hit = &result["best"]["hits"][0];
++        ::std::assert_eq!(hit["sort"], json!(["1.2345"]));
++        ::std::assert_eq!(hit["docvalue_fields"]["amount"], json!(quotes));
++        ::std::assert_eq!(
++            keys_and_counts(result),
++            json!([["1.2345", 1], ["1.2346", 2]])
++        );
++    }
++    record_completion("reports::four_place_quotes_retain_every_tick_across_shards");
++}
++
++// Prices of each category. No two properties rank the categories alike.
++const CATEGORIES: [(&str, &[&str]); 4] = [
++    ("a", &["1.00", "5.00"]),
++    ("b", &["3.00", "3.50", "-2.00"]),
++    ("c", &["4.00"]),
++    ("d", &["-1.00", "-1.00", "-1.00", "-1.00", "6.00"]),
++];
++const RANKED: [(&str, [&str; 4]); 5] = [
++    ("count", ["d", "b", "a", "c"]),
++    ("sum", ["a", "b", "c", "d"]),
++    ("min", ["c", "a", "d", "b"]),
++    ("max", ["d", "a", "c", "b"]),
++    ("avg", ["c", "a", "b", "d"]),
++];
++
++// One document per price. A commit after every `per_segment` documents splits categories.
++fn catalogue(categories: &[(&str, &[&str])], per_segment: usize) -> Searcher {
++    let mut b = Schema::builder();
++    b.add_text_field("cat", STRING | FAST);
++    b.add_u64_field("kind", FAST);
++    b.add_decimal_field("amount", 2, FAST);
++    let schema = b.build();
++    let index = Index::create_in_ram(schema.clone());
++    let mut w = writer(&index);
++    let offers = categories
++        .iter()
++        .flat_map(|(cat, prices)| prices.iter().map(move |price| (cat, price)));
++    for (number, (cat, price)) in offers.enumerate() {
++        let doc = json!({"cat":cat,"kind":1,"amount":price});
++        w.add_document(parse_doc(&schema, doc)).unwrap();
++        if (number + 1) % per_segment == 0 {
++            w.commit().unwrap();
++        }
++    }
++    w.commit().unwrap();
++    w.wait_merging_threads().unwrap();
++    searcher(&index)
++}
++
++fn categories(result: &Json) -> Vec<String> {
++    result["t"]["buckets"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|bucket| match &bucket["key"] {
++            Json::Array(keys) => keys[0].as_str().unwrap().to_owned(),
++            key => key.as_str().unwrap().to_owned(),
++        })
++        .collect()
++}
++
++// A coordinator may shrink the merged buckets again before asking for the final result.
++fn pruned(req: &Json, shards: &[&Searcher]) -> Json {
++    let parsed: Aggregations = serde_json::from_value(req.clone()).unwrap();
++    let agg = DistributedAggregationCollector::from_aggs(parsed.clone(), Default::default());
++    let mut merged = shards[0].search(&AllQuery, &agg).unwrap();
++    for shard in &shards[1..] {
++        merged
++            .merge_fruits(shard.search(&AllQuery, &agg).unwrap())
++            .unwrap();
++    }
++    for mode in [PruneMode::Intermediate, PruneMode::Final] {
++        merged.prune_intermediate_results(&parsed, mode).unwrap();
++    }
++    let result = merged
++        .into_final_result(parsed, Default::default())
++        .unwrap();
++    serde_json::to_value(result).unwrap()
++}
++
++fn directed(best_first: &[&str], direction: &str) -> Vec<String> {
++    let mut order: Vec<_> = best_first.iter().map(|cat| (*cat).to_owned()).collect();
++    if direction == "asc" {
++        order.reverse();
++    }
++    order
++}
++
++#[test]
++fn terms_can_be_ordered_by_every_nested_price_statistic() {
++    let single = catalogue(&CATEGORIES, 100);
++    let split = catalogue(&CATEGORIES, 2);
++    let (left, right) = CATEGORIES.split_at(2);
++    let shards = [catalogue(left, 100), catalogue(right, 2)];
++    let halves = [catalogue(left, 100), catalogue(right, 100)];
++    let shapes = [
++        json!({"terms":{"field":"cat"}}),
++        json!({"multi_terms":{"terms":[{"field":"cat"},{"field":"kind"}]}}),
++    ];
++    for mut shape in shapes {
++        let kind = shape.as_object().unwrap().keys().next().unwrap().clone();
++        shape["aggs"] = stats_req();
++        for (property, best_first) in &RANKED {
++            for direction in ["asc", "desc"] {
++                let context = ::std::format!("{kind} s.{property} {direction}");
++                let expected = directed(best_first, direction);
++                shape[&kind]["order"] = json!({(::std::format!("s.{property}")): direction});
++                for size in [2, 10] {
++                    shape[&kind]["size"] = json!(size);
++                    let req = json!({"t":shape});
++                    let kept = &expected[..size.min(4)];
++                    for result in [
++                        aggregate(&single, &req, &AllQuery),
++                        aggregate(&split, &req, &AllQuery),
++                        distributed(&req, &[&single]),
++                        distributed(&req, &[&shards[0], &shards[1]]),
++                    ] {
++                        ::std::assert_eq!(categories(&result), kept, "{context}, size {size}");
++                    }
++                }
++                // No category spans two segments, so every cutoff must keep the winner.
++                shape[&kind]["size"] = json!(1);
++                shape[&kind]["segment_size"] = json!(1);
++                let req = json!({"t":shape});
++                for result in [
++                    aggregate(&single, &req, &AllQuery),
++                    distributed(&req, &[&halves[0], &halves[1]]),
++                    pruned(&req, &[&halves[0], &halves[1]]),
++                    pruned(&req, &[&halves[1], &halves[0]]),
++                ] {
++                    ::std::assert_eq!(categories(&result), expected[..1], "{context}, cutoff");
++                }
++                shape[&kind].as_object_mut().unwrap().remove("segment_size");
++            }
++        }
++    }
++    record_completion("reports::terms_can_be_ordered_by_every_nested_price_statistic");
++}
++
++#[test]
++fn one_cent_decides_the_order_of_large_nested_prices() {
++    // Every price has the same nearest f64. Insertion order matches neither direction.
++    let quotes: [(&str, &[&str]); 3] = [
++        ("middle", &["18446744073709551616.02"]),
++        ("high", &["18446744073709551616.03"]),
++        ("low", &["18446744073709551616.01"]),
++    ];
++    let single = catalogue(&quotes, 100);
++    let split = catalogue(&quotes, 1);
++    for property in ["sum", "min", "max", "avg"] {
++        for direction in ["asc", "desc"] {
++            let expected = directed(&["high", "middle", "low"], direction);
++            let order = json!({(::std::format!("s.{property}")): direction});
++            let mut req = json!({"t":{"terms":{"field":"cat","order":order},"aggs":stats_req()}});
++            for result in [
++                aggregate(&single, &req, &AllQuery),
++                aggregate(&split, &req, &AllQuery),
++                distributed(&req, &[&split, &split]),
++            ] {
++                ::std::assert_eq!(categories(&result), expected, "s.{property} {direction}");
++            }
++            req["t"]["terms"]["size"] = json!(1);
++            req["t"]["terms"]["segment_size"] = json!(1);
++            for result in [
++                aggregate(&single, &req, &AllQuery),
++                aggregate(&split, &req, &AllQuery),
++                pruned(&req, &[&split, &split]),
++            ] {
++                ::std::assert_eq!(
++                    categories(&result),
++                    expected[..1],
++                    "s.{property} {direction}"
++                );
++            }
++        }
++    }
++    crate::edges::wide_totals_and_multi_terms_keep_exact_order();
++    record_completion("reports::one_cent_decides_the_order_of_large_nested_prices");
++}
+diff --git a/tests/decimal_contract_ccccc4.rs b/tests/decimal_contract_ccccc4.rs
+new file mode 100644
+index 0000000..bec60a8
+--- /dev/null
++++ b/tests/decimal_contract_ccccc4.rs
+@@ -0,0 +1,277 @@
++use std::path::PathBuf;
++use std::process::Command;
++
++fn run(name: &str) {
++    let state = PathBuf::from(std::env::var_os("DECIMAL_CLIENT").expect("run test.sh new"));
++    let executable_path = state.join("executable");
++    let executable = std::fs::read_to_string(&executable_path).unwrap_or_else(|_| {
++        let log = std::fs::read_to_string(state.join("build.log")).unwrap_or_default();
++        let log: String = log.chars().take(2600).collect();
++        ::std::panic!("decimal client failed to build:\n{log}");
++    });
++    let output = Command::new(executable.trim_end())
++        .args(["--exact", name, "--nocapture"])
++        .output()
++        .expect("run decimal client");
++    let stdout = String::from_utf8_lossy(&output.stdout);
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    ::std::assert!(
++        std::fs::read_to_string(state.join(name.replace("::", "_")))
++            .as_deref()
++            .ok()
++            == Some(name)
++            && output.status.success(),
++        "{name}: status {}\n{stdout}\n{stderr}",
++        output.status
++    );
++}
++
++#[test]
++fn schema_roundtrips_type_and_independent_flags() {
++    run("schema_roundtrips_type_and_independent_flags");
++}
++
++#[test]
++fn parse_and_display_preserve_the_declared_scale() {
++    run("parse_and_display_preserve_the_declared_scale");
++}
++
++#[test]
++fn parse_rejects_out_of_range_scales_and_coefficients() {
++    run("parse_rejects_out_of_range_scales_and_coefficients");
++}
++
++#[test]
++fn no_silent_rounding_on_any_input_path() {
++    run("no_silent_rounding_on_any_input_path");
++}
++
++#[test]
++fn reject_non_decimal_syntax() {
++    run("reject_non_decimal_syntax");
++}
++
++#[test]
++fn json_requires_strings_including_array_elements() {
++    run("json_requires_strings_including_array_elements");
++}
++
++#[test]
++fn native_document_values_roundtrip_through_store_and_postings() {
++    run("native_document_values_roundtrip_through_store_and_postings");
++}
++
++#[test]
++fn exact_and_set_queries_share_normalized_terms() {
++    run("exact_and_set_queries_share_normalized_terms");
++}
++
++#[test]
++fn open_and_bounded_ranges_match_any_value_once() {
++    run("open_and_bounded_ranges_match_any_value_once");
++}
++
++#[test]
++fn inclusive_and_exclusive_bounds_at_precision_limits() {
++    run("inclusive_and_exclusive_bounds_at_precision_limits");
++}
++
++#[test]
++fn sparse_columns_keep_order_and_duplicates_separate_from_storage() {
++    run("sparse_columns_keep_order_and_duplicates_separate_from_storage");
++}
++
++#[test]
++fn erased_sort_uses_the_first_value_across_segments_and_puts_missing_last() {
++    run("erased_sort_uses_the_first_value_across_segments_and_puts_missing_last");
++}
++
++#[test]
++fn terms_count_documents_and_order_before_truncating() {
++    run("terms_count_documents_and_order_before_truncating");
++}
++
++#[test]
++fn distributed_terms_combine_equal_decimals_not_local_ordinals() {
++    run("distributed_terms_combine_equal_decimals_not_local_ordinals");
++}
++
++#[test]
++fn reopen_preserves_different_scales_on_the_same_document() {
++    run("reopen_preserves_different_scales_on_the_same_document");
++}
++
++#[test]
++fn delete_by_decimal_then_merge_and_reopen() {
++    run("delete_by_decimal_then_merge_and_reopen");
++}
++
++#[test]
++fn stats_include_every_occurrence_and_ignore_missing() {
++    run("reports::stats_include_every_occurrence_and_ignore_missing");
++}
++
++#[test]
++fn half_even_average_at_field_scale() {
++    run("reports::half_even_average_at_field_scale");
++}
++
++#[test]
++fn distributed_average_rounds_once_after_merging_counts() {
++    run("reports::distributed_average_rounds_once_after_merging_counts");
++}
++
++#[test]
++fn extreme_totals_survive_cancellation_and_distributed_serialization() {
++    run("reports::extreme_totals_survive_cancellation_and_distributed_serialization");
++}
++
++#[test]
++fn histogram_fills_global_gaps_and_filters_by_documents_not_occurrences() {
++    run("reports::histogram_fills_global_gaps_and_filters_by_documents_not_occurrences");
++}
++
++#[test]
++fn histogram_uses_exact_floor_relative_to_the_offset() {
++    run("reports::histogram_uses_exact_floor_relative_to_the_offset");
++}
++
++#[test]
++fn histogram_origin_and_bucket_math_can_exceed_the_field_width() {
++    run("reports::histogram_origin_and_bucket_math_can_exceed_the_field_width");
++}
++
++#[test]
++fn histogram_rejects_nonpositive_or_inexact_parameters() {
++    run("reports::histogram_rejects_nonpositive_or_inexact_parameters");
++}
++
++#[test]
++fn filled_histogram_gaps_count_towards_the_bucket_limit() {
++    run("reports::filled_histogram_gaps_count_towards_the_bucket_limit");
++}
++
++#[test]
++fn nested_stats_see_the_entire_document_once_per_matching_bucket() {
++    run("reports::nested_stats_see_the_entire_document_once_per_matching_bucket");
++}
++
++#[test]
++fn page_by_exact_price_in_both_directions() {
++    run("paging::page_by_exact_price_in_both_directions");
++}
++
++#[test]
++fn resume_from_a_price_between_buckets_or_equivalent_to_an_existing_key() {
++    run("paging::resume_from_a_price_between_buckets_or_equivalent_to_an_existing_key");
++}
++
++#[test]
++fn composite_cursor_uses_each_source_scale_and_direction() {
++    run("paging::composite_cursor_uses_each_source_scale_and_direction");
++}
++
++#[test]
++fn decimal_cursor_resets_when_the_leading_string_key_changes() {
++    run("paging::decimal_cursor_resets_when_the_leading_string_key_changes");
++}
++
++#[test]
++fn named_price_bands_are_half_open_overlapping_and_keep_request_order() {
++    run("facets::named_price_bands_are_half_open_overlapping_and_keep_request_order");
++}
++
++#[test]
++fn named_bands_reject_duplicate_empty_or_invalid_keys_and_bounds() {
++    run("facets::named_bands_reject_duplicate_empty_or_invalid_keys_and_bounds");
++}
++
++#[test]
++fn range_subaggregations_receive_each_document_once_per_matching_band() {
++    run("facets::range_subaggregations_receive_each_document_once_per_matching_band");
++}
++
++#[test]
++fn decimal_top_hits_expose_exact_sort_keys_and_all_doc_values() {
++    run("facets::decimal_top_hits_expose_exact_sort_keys_and_all_doc_values");
++}
++
++#[test]
++fn a_decimal_secondary_sort_breaks_ties_within_each_group() {
++    run("facets::a_decimal_secondary_sort_breaks_ties_within_each_group");
++}
++
++#[test]
++fn top_hits_in_price_bands_sort_by_first_value_even_when_another_value_matches() {
++    run("facets::top_hits_in_price_bands_sort_by_first_value_even_when_another_value_matches");
++}
++
++#[test]
++fn ascending_decimal_index_order_survives_an_interleaving_merge() {
++    run("facets::ascending_decimal_index_order_survives_an_interleaving_merge");
++}
++
++#[test]
++fn descending_decimal_index_order_survives_an_interleaving_merge() {
++    run("facets::descending_decimal_index_order_survives_an_interleaving_merge");
++}
++
++#[test]
++fn gap_inside_a_report_keeps_the_nested_sum_at_field_scale() {
++    run("reports::gap_inside_a_report_keeps_the_nested_sum_at_field_scale");
++}
++
++#[test]
++fn composite_cursor_rejects_inexact_or_invalid_prices() {
++    run("paging::composite_cursor_rejects_inexact_or_invalid_prices");
++}
++
++#[test]
++fn composite_missing_price_cursor_roundtrips() {
++    run("paging::composite_missing_price_cursor_roundtrips");
++}
++
++#[test]
++fn empty_index_keeps_the_declared_scale() {
++    run("reports::empty_index_keeps_the_declared_scale");
++}
++
++#[test]
++fn empty_shards_preserve_composite_page_order_and_size() {
++    run("reports::empty_shards_preserve_composite_page_order_and_size");
++}
++
++#[test]
++fn empty_index_checks_composite_cursor_scale() {
++    run("reports::empty_index_checks_composite_cursor_scale");
++}
++
++#[test]
++fn extended_histogram_uses_scale_without_observed_buckets() {
++    run("reports::extended_histogram_uses_scale_without_observed_buckets");
++}
++
++#[test]
++fn trailing_empty_band_has_an_empty_composite_page() {
++    run("reports::trailing_empty_band_has_an_empty_composite_page");
++}
++
++#[test]
++fn typed_prices_must_fit_the_destination_scale() {
++    run("typed_prices_must_fit_the_destination_scale");
++}
++
++#[test]
++fn four_place_quotes_retain_every_tick_across_shards() {
++    run("reports::four_place_quotes_retain_every_tick_across_shards");
++}
++
++#[test]
++fn terms_can_be_ordered_by_every_nested_price_statistic() {
++    run("reports::terms_can_be_ordered_by_every_nested_price_statistic");
++}
++
++#[test]
++fn one_cent_decides_the_order_of_large_nested_prices() {
++    run("reports::one_cent_decides_the_order_of_large_nested_prices");
++}
+diff --git a/tests/numeric_fields_2d442d.rs b/tests/numeric_fields_2d442d.rs
+new file mode 100644
+index 0000000..aff70e0
+--- /dev/null
++++ b/tests/numeric_fields_2d442d.rs
+@@ -0,0 +1,166 @@
++// Public integration checks for the existing numeric paths shared by decimal fields.
++use std::net::Ipv6Addr;
++
++use serde_json::{json, Value as Json};
++use tantivy::aggregation::agg_req::Aggregations;
++use tantivy::aggregation::AggregationCollector;
++use tantivy::collector::sort_key::SortByErasedType;
++use tantivy::collector::{Count, TopDocs};
++use tantivy::merge_policy::NoMergePolicy;
++use tantivy::query::{AllQuery, QueryParser};
++use tantivy::schema::{Schema, TantivyDocument, Term, Value, FAST, INDEXED, STORED};
++use tantivy::{Index, Order, Searcher};
++
++fn records(merge: bool) -> Searcher {
++    let mut builder = Schema::builder();
++    let id = builder.add_u64_field("id", INDEXED | STORED | FAST);
++    let cents = builder.add_i64_field("cents", INDEXED | STORED | FAST);
++    let address = builder.add_ip_addr_field("address", FAST | INDEXED);
++    let index = Index::create_in_ram(builder.build());
++    let mut w = index.writer_with_num_threads(1, 20_000_000).unwrap();
++    w.set_merge_policy(Box::new(NoMergePolicy));
++    for (row, values) in [&[-5i64, 4, -5][..], &[100], &[], &[7], &[2]]
++        .iter()
++        .enumerate()
++    {
++        let mut doc = TantivyDocument::default();
++        doc.add_u64(id, row as u64);
++        doc.add_ip_addr(address, Ipv6Addr::from((1u128 << 112) + row as u128));
++        for &v in *values {
++            doc.add_i64(cents, v);
++        }
++        w.add_document(doc).unwrap();
++        if row == 2 {
++            w.commit().unwrap();
++        }
++    }
++    w.delete_term(Term::from_field_u64(id, 1));
++    w.commit().unwrap();
++    if merge {
++        w.merge(&index.searchable_segment_ids().unwrap())
++            .wait()
++            .unwrap();
++    }
++    w.wait_merging_threads().unwrap();
++    index.reader().unwrap().searcher()
++}
++
++fn count(s: &Searcher, text: &str) -> usize {
++    let parser = QueryParser::for_index(s.index(), ::std::vec![]);
++    let q = parser.parse_query(text).unwrap();
++    s.search(&q, &Count).unwrap()
++}
++
++#[test]
++fn signed_queries_use_exact_terms() {
++    let s = records(false);
++    ::std::assert_eq!(count(&s, "cents:-5"), 1);
++    ::std::assert_eq!(count(&s, "cents:100"), 0);
++}
++
++#[test]
++fn set_query_counts_each_document_once() {
++    ::std::assert_eq!(count(&records(true), "cents: IN [-5 4 7]"), 2);
++}
++
++#[test]
++fn signed_ranges_can_hit_later_values() {
++    ::std::assert_eq!(count(&records(false), "cents:[3 TO 7}"), 1);
++}
++
++#[test]
++fn term_delete_is_retained_by_merge() {
++    let s = records(true);
++    ::std::assert_eq!(s.num_docs(), 4);
++    ::std::assert_eq!(count(&s, "id:1"), 0);
++    ::std::assert_eq!(count(&s, "id:[0 TO 2]"), 2);
++}
++
++#[test]
++fn stored_values_and_fast_columns_remain_aligned() {
++    let s = records(true);
++    let f = s.schema().get_field("cents").unwrap();
++    let seg = s.segment_reader(0);
++    let cents = seg.fast_fields().i64("cents").unwrap();
++    let id = seg.fast_fields().u64("id").unwrap();
++    let store = seg.get_store_reader(1).unwrap();
++    for row in 0..seg.num_docs() {
++        let doc: TantivyDocument = store.get(row).unwrap();
++        let values = doc
++            .get_all(f)
++            .map(|v| v.as_i64().unwrap())
++            .collect::<Vec<_>>();
++        let expected: &[i64] = match id.first(row).unwrap() {
++            0 => &[-5, 4, -5],
++            2 => &[],
++            3 => &[7],
++            4 => &[2],
++            _ => ::std::panic!("deleted row"),
++        };
++        ::std::assert_eq!(values, expected);
++        ::std::assert_eq!(cents.values_for_doc(row).collect::<Vec<_>>(), expected);
++    }
++}
++
++#[test]
++fn wide_ip_column_survives_compaction() {
++    let s = records(true);
++    let fast = s.segment_reader(0).fast_fields();
++    let ids = fast.u64("id").unwrap();
++    let ip = fast.ip_addr("address").unwrap();
++    for row in 0..4 {
++        let expected = Ipv6Addr::from((1u128 << 112) + u128::from(ids.first(row).unwrap()));
++        ::std::assert_eq!(ip.first(row), Some(expected));
++    }
++    ::std::assert!(fast.i64("address").is_err());
++}
++
++#[test]
++fn erased_sort_orders_present_integers_before_missing() {
++    let s = records(false);
++    let field = s.schema().get_field("id").unwrap();
++    for (order, expected) in [(Order::Asc, [0, 4, 3, 2]), (Order::Desc, [3, 4, 0, 2])] {
++        let hits = TopDocs::with_limit(4).order_by((SortByErasedType::for_field("cents"), order));
++        let ids = s
++            .search(&AllQuery, &hits)
++            .unwrap()
++            .into_iter()
++            .map(|(_, addr)| {
++                let d: TantivyDocument = s.doc(addr).unwrap();
++                d.get_first(field).unwrap().as_u64().unwrap()
++            })
++            .collect::<Vec<_>>();
++        ::std::assert_eq!(ids, expected);
++    }
++}
++
++fn report(s: &Searcher, request: Json) -> Json {
++    let req: Aggregations = serde_json::from_value(request).unwrap();
++    let aggs = AggregationCollector::from_aggs(req, Default::default());
++    serde_json::to_value(s.search(&AllQuery, &aggs).unwrap()).unwrap()
++}
++
++#[test]
++fn existing_stats_include_duplicates_and_skip_absent_values() {
++    let result = report(&records(false), json!({"s":{"stats":{"field":"cents"}}}));
++    ::std::assert_eq!(result["s"]["count"], 5);
++    ::std::assert_eq!(result["s"]["sum"].as_f64(), Some(3.0));
++    ::std::assert_eq!(result["s"]["min"].as_f64(), Some(-5.0));
++    ::std::assert_eq!(result["s"]["max"].as_f64(), Some(7.0));
++}
++
++#[test]
++fn integer_terms_order_survives_deletions() {
++    let s = records(true);
++    let result = report(
++        &s,
++        json!({"a":{"terms":{"field":"id","order":{"_key":"asc"},"size":3}}}),
++    );
++    let keys = result["a"]["buckets"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|v| v["key"].as_u64().unwrap())
++        .collect::<Vec<_>>();
++    ::std::assert_eq!(keys, [0, 2, 3]);
++}
