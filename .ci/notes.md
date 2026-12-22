@@ -7,3 +7,23 @@
 - Lead's H200 checks on this hash: m4/ (17 wrong variants; m2-hist-empty passing is expected since that check was relaxed), lib suite, clippy, gate/out/ (offline Docker, root x3 and uid 1000).
 - Scope. Solution Quality: re-run the two prior blockers, review the three changed files (intermediate_agg_result.rs, term_agg/mod.rs, segment_writer.rs; `git -C gold28 diff aaf86ab 92318e8 -- src`), and take your own speed measurement of terms and composite; everything else is byte-identical to v28d, which your SHIAA-151 round already covered (v1/solqsim). Test Quality: full method (the tests changed), using the lead's data above instead of rebuilding what is already measured. VT/VS/VF: full method.
 - H200 /dev/shm now has about 12 GB free; several checkers run at once, so keep CARGO_BUILD_JOBS at 4.
+
+## Round v28j (this run supersedes v28i)
+
+Hashes: description a8197e0e, Dockerfile 36835dcd, test.patch d0164964, solution.patch 302fd34d, task.json adef5546.
+
+Changes since v28i, all in response to the previous CI round:
+- Solution Quality (v28i NO-GO): `CompositeBucketCollector` had grown from 8 to 12 bytes through `last_doc`, slowing plain
+  composite requests (+2-3 %, +8-9 % at size 1000 in one layout). v28j restores `{count, bucket_id}` (8 B, pinned by
+  unit test `composite_buckets_stay_small` in composite/collector.rs). The once-per-document de-duplication for
+  decimal sources now lives in `SegmentCompositeCollector::last_doc_by_bucket: Vec<DocId>` indexed by bucket id,
+  passed as `Option<&mut Vec<DocId>>` only when a source is decimal, and counted in memory consumption.
+  Re-check: plain composite (string/u64, sizes 10/100/1000) and terms with avg/max sub-aggregations against base.
+- Test Quality (v28i NO-GO): B1 negative `s.avg` ordering cell added (reports.rs, asc/desc, single/split/distributed);
+  A1 `missing:"junk"` on an index with no segment may now be rejected or accepted lazily (edges.rs); B2 a literal
+  `-1.10` followed by 60 zeros parses at scale 2 (main.rs). test.sh digests updated.
+- New wrong variants in $W/variants: m10-neg-avg, m11-long-zeros, m12-composite-nodedup. CI: all 20 wrong/good
+  variants behave as expected (17 wrong caught; good and m2-hist-empty pass), Docker sol/nosol uid 0/1000 green,
+  lib suite + clippy + nightly fmt green.
+- Scope: Solution Quality may limit itself to the composite change plus its own perf re-measurement and a re-check of
+  the v28i findings; Test Quality runs its full procedure.
