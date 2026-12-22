@@ -1057,7 +1057,7 @@ index 19d2955..96a056c 100644
 +            )?,
              // assume the column's type is ordered after the after_key's type
 diff --git a/src/aggregation/bucket/composite/collector.rs b/src/aggregation/bucket/composite/collector.rs
-index 9e664d6..d9cc8da 100644
+index 9e664d6..a8770cc 100644
 --- a/src/aggregation/bucket/composite/collector.rs
 +++ b/src/aggregation/bucket/composite/collector.rs
 @@ -28,2 +28,3 @@
@@ -1070,24 +1070,56 @@ index 9e664d6..d9cc8da 100644
 +    /// decimal, so that the buckets of other requests stay as small as before.
 +    last_doc_by_bucket: Vec<crate::DocId>,
  }
-@@ -151,4 +155,8 @@
+@@ -151,12 +155,30 @@
  
+-        for doc in docs {
+-            let mut visitor = CompositeKeyVisitor {
+-                doc_id: *doc,
+-                composite_agg_data: &self.req_data,
+-                buckets: &mut self.parent_buckets[parent_bucket_id as usize],
+-                sub_agg: &mut self.sub_agg,
+-                bucket_id_provider: &mut self.bucket_id_provider,
+-                sub_level_values: SmallVec::new(),
+-            };
+-            visitor.visit(0, true)?;
 +        // Decimal terms count documents once per composite key. Preserve the
 +        // existing occurrence counts for requests with no decimal source.
-+        let has_decimal_source = self.req_data.decimal_scales.iter().any(Option::is_some);
-         for doc in docs {
-             let mut visitor = CompositeKeyVisitor {
-+                last_doc_by_bucket: has_decimal_source.then_some(&mut self.last_doc_by_bucket),
-                 doc_id: *doc,
-@@ -210,2 +218,3 @@
++        if self.req_data.decimal_scales.iter().any(Option::is_some) {
++            for doc in docs {
++                let mut visitor = CompositeKeyVisitor {
++                    seen: &mut self.last_doc_by_bucket,
++                    doc_id: *doc,
++                    composite_agg_data: &self.req_data,
++                    buckets: &mut self.parent_buckets[parent_bucket_id as usize],
++                    sub_agg: &mut self.sub_agg,
++                    bucket_id_provider: &mut self.bucket_id_provider,
++                    sub_level_values: SmallVec::new(),
++                };
++                visitor.visit(0, true)?;
++            }
++        } else {
++            for doc in docs {
++                let mut visitor = CompositeKeyVisitor {
++                    seen: CountEveryOccurrence,
++                    doc_id: *doc,
++                    composite_agg_data: &self.req_data,
++                    buckets: &mut self.parent_buckets[parent_bucket_id as usize],
++                    sub_agg: &mut self.sub_agg,
++                    bucket_id_provider: &mut self.bucket_id_provider,
++                    sub_level_values: SmallVec::new(),
++                };
++                visitor.visit(0, true)?;
++            }
+         }
+@@ -210,2 +232,3 @@
          self.parent_buckets[parent_bucket_id as usize].memory_consumption()
 +            + (self.last_doc_by_bucket.capacity() * mem::size_of::<crate::DocId>()) as u64
      }
-@@ -227,2 +236,3 @@
+@@ -227,2 +250,3 @@
              num_sources,
 +            last_doc_by_bucket: Vec::new(),
          })
-@@ -236,2 +246,7 @@
+@@ -236,2 +260,7 @@
      ) -> crate::Result<IntermediateCompositeBucketResult> {
 +        // A parent such as a named band or filter can emit a bucket
 +        // without ever collecting a document for this child.
@@ -1095,7 +1127,7 @@ index 9e664d6..d9cc8da 100644
 +            return Ok(IntermediateCompositeBucketResult::empty(&self.req_data.req));
 +        }
          let empty_map = DynArrayHeapMap::try_new(self.num_sources)?;
-@@ -270,13 +285,3 @@
+@@ -270,13 +299,3 @@
              entries: dict,
 -            target_size: composite_data.req.size,
 -            orders: composite_data
@@ -1110,48 +1142,75 @@ index 9e664d6..d9cc8da 100644
 -                .collect(),
 +            ..IntermediateCompositeBucketResult::empty(&composite_data.req)
          })
-@@ -323,2 +328,3 @@
+@@ -321,4 +340,37 @@
+ 
++/// Decides whether a document is counted again when it reaches a bucket it already reached.
++trait SeenDocs {
++    /// Returns true the first time `doc_id` reaches `bucket_id`.
++    fn first_visit(&mut self, bucket_id: BucketId, doc_id: crate::DocId) -> bool;
++}
++
++/// Requests with no decimal source count every occurrence, as before.
++struct CountEveryOccurrence;
++
++impl SeenDocs for CountEveryOccurrence {
++    #[inline(always)]
++    fn first_visit(&mut self, _bucket_id: BucketId, _doc_id: crate::DocId) -> bool {
++        true
++    }
++}
++
++/// Decimal sources count a document once per composite key: the last document per bucket id.
++impl SeenDocs for &mut Vec<crate::DocId> {
++    #[inline]
++    fn first_visit(&mut self, bucket_id: BucketId, doc_id: crate::DocId) -> bool {
++        let idx = bucket_id as usize;
++        if self.len() <= idx {
++            self.resize(idx + 1, crate::TERMINATED);
++        }
++        if self[idx] == doc_id {
++            return false;
++        }
++        self[idx] = doc_id;
++        true
++    }
++}
++
+ fn collect_bucket_with_limit(
      doc_id: crate::DocId,
-+    mut last_doc_by_bucket: Option<&mut Vec<crate::DocId>>,
++    seen: &mut impl SeenDocs,
      limit_num_buckets: usize,
-@@ -330,2 +336,14 @@
+@@ -330,2 +382,7 @@
      let mut record_in_bucket = |bucket: &mut CompositeBucketCollector| {
 +        // One document's Cartesian product is visited together. Repeated
 +        // values can reach the same key more than once, even nonconsecutively.
-+        if let Some(last_doc_by_bucket) = last_doc_by_bucket.as_deref_mut() {
-+            let idx = bucket.bucket_id as usize;
-+            if last_doc_by_bucket.len() <= idx {
-+                last_doc_by_bucket.resize(idx + 1, crate::TERMINATED);
-+            }
-+            if last_doc_by_bucket[idx] == doc_id {
-+                return;
-+            }
-+            last_doc_by_bucket[idx] = doc_id;
++        if !seen.first_visit(bucket.bucket_id, doc_id) {
++            return;
 +        }
          bucket.count += 1;
-@@ -379,2 +397,3 @@
+@@ -379,2 +436,3 @@
                  &agg_data.composite_accessors[idx].accessors,
 +                agg_data.decimal_scales[idx],
              )
-@@ -388,2 +407,3 @@
+@@ -388,2 +446,3 @@
      composite_accessors: &[CompositeAccessor],
 +    decimal_scale: Option<u8>,
  ) -> crate::Result<CompositeIntermediateKey> {
-@@ -407,3 +427,3 @@
+@@ -407,3 +466,3 @@
              } = &composite_accessors[decoded_accessor_idx as usize];
 -            resolve_term(val, column_type, str_dict_column, column)?
 +            resolve_term(val, column_type, str_dict_column, column, decimal_scale)?
          }
-@@ -425,2 +445,3 @@
+@@ -425,2 +484,3 @@
      column: &Column,
 +    decimal_scale: Option<u8>,
  ) -> crate::Result<CompositeIntermediateKey> {
-@@ -444,3 +465,3 @@
+@@ -444,3 +504,3 @@
          CompositeIntermediateKey::Bool(val)
 -    } else if *column_type == ColumnType::IpAddr {
 +    } else if matches!(column_type, ColumnType::IpAddr | ColumnType::Decimal) {
          let compact_space_accessor = column
-@@ -455,4 +476,13 @@
+@@ -455,4 +515,13 @@
          let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
 -        let val = Ipv6Addr::from_u128(val);
 -        CompositeIntermediateKey::IpAddr(val)
@@ -1167,15 +1226,22 @@ index 9e664d6..d9cc8da 100644
 +            CompositeIntermediateKey::IpAddr(Ipv6Addr::from_u128(val))
 +        }
      } else if *column_type == ColumnType::U64 {
-@@ -479,2 +509,3 @@
- struct CompositeKeyVisitor<'a> {
-+    last_doc_by_bucket: Option<&'a mut Vec<crate::DocId>>,
+@@ -478,3 +547,4 @@
+ /// For each of those tuple-key, that are after the limit key, we call collect_bucket_with_limit.
+-struct CompositeKeyVisitor<'a> {
++struct CompositeKeyVisitor<'a, S: SeenDocs> {
++    seen: S,
      doc_id: crate::DocId,
-@@ -499,2 +530,3 @@
+@@ -487,3 +557,3 @@
+ 
+-impl CompositeKeyVisitor<'_> {
++impl<S: SeenDocs> CompositeKeyVisitor<'_, S> {
+     /// Depth-first walk of the accessors to build the composite key combinations
+@@ -499,2 +569,3 @@
                      self.doc_id,
-+                    self.last_doc_by_bucket.as_deref_mut(),
++                    &mut self.seen,
                      self.composite_agg_data.req.size as usize,
-@@ -644 +676,10 @@
+@@ -644 +715,10 @@
  }
 +
 +#[cfg(test)]

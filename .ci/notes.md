@@ -27,3 +27,11 @@ Changes since v28i, all in response to the previous CI round:
   lib suite + clippy + nightly fmt green.
 - Scope: Solution Quality may limit itself to the composite change plus its own perf re-measurement and a re-check of
   the v28i findings; Test Quality runs its full procedure.
+
+## Round v28k (supersedes v28j; tests identical to v28j)
+
+solution.patch da1c0e6e (other four files as v28j). The composite de-duplication is now chosen once per `collect`
+call through a `SeenDocs` type parameter of `CompositeKeyVisitor`: requests with no decimal source use
+`CountEveryOccurrence` (always true, inlined), so their per-key path has no extra branch or argument; decimal
+requests use the side vector of v28j. H200 perf (GitHub SolQ harness, layouts A/B, 8 alternating rounds vs base):
+composite size 10/100/1000 and string+u64 within 0.98-1.05; v28i was 1.09-1.11 on sizes 10/100.
