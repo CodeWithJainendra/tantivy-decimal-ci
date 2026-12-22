@@ -45,3 +45,22 @@ arrays exactly as base's INDEXED u64 field does ("Expected a U64"). H200: 50/50 
 lib 1363 pass / 8 ignored. Composite perf unchanged from v28k (control 0.99-1.02; v28k 1.02-1.05).
 Scope for Solution Quality: the v28k composite change and its perf against base, the null change, and the earlier
 findings listed above.
+
+## Round v28m (supersedes v28l; this is the bundle to review)
+
+Hashes: description a8197e0e, Dockerfile 36835dcd, test.patch df48c3e1 (144334 B), solution.patch ee72ded0, task.json adef5546.
+
+- Solution: v28l plus one change in src/indexer/segment_writer.rs. A Paperclip Test Quality round found that a
+  correct-scale array on an INDEXED decimal field passed the preflight, was refused by the inverted index after an
+  earlier field had recorded its fieldnorm, and the next document on a SingleSegmentIndexWriter panicked ("Cannot
+  register a given fieldnorm twice"). The preflight now refuses such an array with the inverted index's own message
+  ("Expected a Decimal for field ..."), before any writer sees the document; the next document indexes normally.
+  Base's INDEXED u64 field refuses the same array with "Expected a U64".
+- Tests: a Paperclip Test Quality round on v28i found coverage gaps (cursor and range-bound syntax such as
+  `decimal:+2` / `.5`, `Searcher::space_usage()` with a decimal fast field, decimal_range bucket bounds as strings at
+  the field scale, a typed array with one wrong-scale element, scale-38 composite cursors, merged `_key` pruning,
+  multi_terms cut, parent-made buckets, repeated values in another composite source, scale above 38, equal bands).
+  Its candidate edits of edges.rs, main.rs and facets.rs are applied on top of the v28j cells, formatted with
+  nightly rustfmt; test.sh digests updated. H200: gold 50/50 three times, lib 1363 pass, cargo +nightly fmt --all
+  clean, clippy clean.
+- Full Test Quality procedure; Solution Quality scope: composite (v28k), null (v28l), indexed arrays (v28m), perf.

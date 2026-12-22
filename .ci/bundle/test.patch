@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..4860e70
+index 0000000..9066e96
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -56,9 +56,9 @@ index 0000000..4860e70
 +    ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
 +
 +digests = {
-+    "tests/decimal_cases_0a499e/edges.rs": "3061aac39178dd57a2387bf4bfef3cc0d5b0e7f8e6e79206ea65ef94edb3160c",
-+    "tests/decimal_cases_0a499e/facets.rs": "cf3f7767a03ddbe03b5b410525f3fb80e699696f97d86f5ed6eac7603dfbfb1b",
-+    "tests/decimal_cases_0a499e/main.rs": "90bc4114b587ce4ec0dfb610de4621f82a53bdbf2bbab1ecb578ef7c7729d496",
++    "tests/decimal_cases_0a499e/edges.rs": "6244d7f31da529a8e8550e4bb4be6c84a49e28ad3c26f7e1712c3bdef9b6230b",
++    "tests/decimal_cases_0a499e/facets.rs": "66a458f70f273c334b936ee62bdc3d739b8993f931ee0d9f6dc1a14c539a2bc6",
++    "tests/decimal_cases_0a499e/main.rs": "6611460e0d41a993706f7912279e1cee441340049daa7dcdc26ec3b2918dec16",
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
 +    "tests/decimal_cases_0a499e/reports.rs": "9f080272c40869c139313891a8de7827c91c5648e5b133083cda3963bbc75538",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
@@ -173,10 +173,10 @@ index 0000000..4860e70
 +exit "$status"
 diff --git a/tests/decimal_cases_0a499e/edges.rs b/tests/decimal_cases_0a499e/edges.rs
 new file mode 100644
-index 0000000..461e198
+index 0000000..6223a7a
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/edges.rs
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,658 @@
 +// Further cases called from the tests named beside each function.
 +use serde_json::{json, Value as Json};
 +use tantivy::aggregation::agg_req::Aggregations;
@@ -330,9 +330,38 @@ index 0000000..461e198
 +    }
 +}
 +
++// reports::empty_index_keeps_the_declared_scale (via empty_index_checks_range_bounds)
++fn literals_follow_the_decimal_syntax(empty: &Searcher) {
++    let s = shop();
++    for bad in ["+1", ".5", "-.5", "1.", " 1", "1 "] {
++        let after = ::std::format!("decimal:{bad}");
++        let band = |side: &str| json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k",(side):bad}]}}});
++        for req in [
++            json!({"c":{"composite":{"size":1,"after":{"p":after},
++                "sources":[{"p":{"terms":{"field":"d"}}}]}}}),
++            band("from"),
++            band("to"),
++        ] {
++            rejected(&s, req.clone());
++            rejected(empty, req);
++        }
++        rejected(
++            &s,
++            json!({"s":{"decimal_stats":{"field":"d","missing":bad}}}),
++        );
++        for (interval, offset) in [(bad, "0"), ("1", bad)] {
++            rejected(
++                &s,
++                json!({"h":{"decimal_histogram":{"field":"d","interval":interval,"offset":offset}}}),
++            );
++        }
++    }
++}
++
 +// reports::empty_index_keeps_the_declared_scale
 +pub(crate) fn empty_index_checks_range_bounds() {
 +    let empty = index(&[]);
++    literals_follow_the_decimal_syntax(&empty);
 +    for band in [
 +        json!({"key":"k","from":"1.001"}),
 +        json!({"key":"k","to":"1.001"}),
@@ -345,6 +374,16 @@ index 0000000..461e198
 +            json!({"r":{"decimal_range":{"field":"d","ranges":[band]}}}),
 +        );
 +    }
++    let padded = json!({"r":{"decimal_range":{"field":"d","ranges":[
++        {"key":"low","from":"1.000","to":"3.000"},{"key":"high","from":"3.0","to":"6.0000000"}]}}});
++    ::std::assert_eq!(
++        keys_and_counts(&ok(&shop(), padded.clone())["r"]),
++        json!([["low", 1], ["high", 1]])
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&ok(&empty, padded)["r"]),
++        json!([["low", 0], ["high", 0]])
++    );
 +    // Populated indexes reject these
 +    // (reports::histogram_rejects_nonpositive_or_inexact_parameters). With no segment an
 +    // implementation may reject them or return no buckets.
@@ -426,6 +465,24 @@ index 0000000..461e198
 +        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}})
 +    )
 +    .is_err());
++    let multi = |req: Json| {
++        let aggs: Aggregations = serde_json::from_value(req).unwrap();
++        let mut collectors = tantivy::collector::MultiCollector::new();
++        let handle =
++            collectors.add_collector(AggregationCollector::from_aggs(aggs, Default::default()));
++        empty
++            .search(&AllQuery, &collectors)
++            .map(|mut fruits| handle.extract(&mut fruits))
++    };
++    let report = multi(json!({"s":{"decimal_stats":{"field":"d"}}})).unwrap();
++    ::std::assert_eq!(
++        stats(&serde_json::to_value(report).unwrap()["s"]),
++        json!([0, "0.00", null, null, null])
++    );
++    ::std::assert!(multi(
++        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k","to":"1.001"}]}}})
++    )
++    .is_err());
 +    let band = ok(
 +        &empty,
 +        json!({"r":{"decimal_range":{"field":"d","ranges":[{"key":"k"}]},
@@ -443,6 +500,24 @@ index 0000000..461e198
 +        stats(&filtered["f"]["s"]),
 +        json!([0, "0.00", null, null, null])
 +    );
++    let mut builder = Schema::builder();
++    builder.add_date_field("at", FAST);
++    builder.add_decimal_field("d", 2, FAST);
++    let dated = Index::create_in_ram(builder.build())
++        .reader()
++        .unwrap()
++        .searcher();
++    let days = ok(
++        &dated,
++        json!({"h":{"date_histogram":{"field":"at","fixed_interval":"1d","min_doc_count":0,
++            "extended_bounds":{"min":0,"max":86400000}},
++            "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++    );
++    let days = days["h"]["buckets"].as_array().unwrap();
++    ::std::assert_eq!(days.len(), 2);
++    for day in days {
++        ::std::assert_eq!(stats(&day["s"]), json!([0, "0.00", null, null, null]));
++    }
 +}
 +
 +// reports::histogram_fills_global_gaps_and_filters_by_documents_not_occurrences
@@ -470,6 +545,45 @@ index 0000000..461e198
 +        keys_and_counts(&sparse["h"]),
 +        json!([["-1000000000.00", 1], ["1000000000.00", 1]])
 +    );
++    // A gap between observed buckets keeps the field scale below a filter too.
++    let ends = index(&[json!({"d":["0"]}), json!({"d":["2"]})]);
++    let (low, high) = (index(&[json!({"d":["0"]})]), index(&[json!({"d":["2"]})]));
++    let gap_req = json!({"h":{"decimal_histogram":{"field":"d","interval":"1"},
++        "aggs":{"f":{"filter":"*","aggs":{"s":{"decimal_stats":{"field":"d"}}}}}}});
++    for out in [
++        ok(&ends, gap_req.clone()),
++        merged(&[&low, &high], gap_req, false),
++    ] {
++        let gap = &out["h"]["buckets"][1];
++        ::std::assert_eq!(gap["key"], "1.00");
++        ::std::assert_eq!(stats(&gap["f"]["s"]), json!([0, "0.00", null, null, null]));
++    }
++    // So do buckets that extended_bounds adds to a segment where no document has the field.
++    let mut builder = Schema::builder();
++    builder.add_f64_field("score", FAST);
++    builder.add_decimal_field("d", 2, FAST);
++    let schema = builder.build();
++    let unscored = Index::create_in_ram(schema.clone());
++    let mut w: IndexWriter = unscored.writer_with_num_threads(1, 20_000_000).unwrap();
++    let doc = TantivyDocument::parse_json(&schema, &json!({"d":"2.00"}).to_string()).unwrap();
++    w.add_document(doc).unwrap();
++    w.commit().unwrap();
++    let unscored = unscored.reader().unwrap().searcher();
++    let banded = ok(
++        &unscored,
++        json!({"h":{"histogram":{"field":"score","interval":1,"min_doc_count":0,
++            "extended_bounds":{"min":0,"max":1}},"aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++    );
++    let banded = banded["h"]["buckets"].as_array().unwrap();
++    ::std::assert_eq!(banded.len(), 2);
++    for bucket in banded {
++        ::std::assert_eq!(stats(&bucket["s"]), json!([0, "0.00", null, null, null]));
++    }
++    // The same span with gaps filled is far beyond the bucket limit.
++    rejected(
++        &far,
++        json!({"h":{"decimal_histogram":{"field":"d","interval":"0.01"}}}),
++    );
 +}
 +
 +// paging::composite_cursor_uses_each_source_scale_and_direction
@@ -486,6 +600,20 @@ index 0000000..461e198
 +    ::std::assert_eq!(
 +        keys_and_counts(&both["c"]),
 +        json!([[{"d":"1.00","e":"0.5000"}, 2], [{"d":"2.00","e":"0.5000"}, 1]])
++    );
++    let repeated = index(&[
++        json!({"cat":["a","a"],"d":["1","1.00"]}),
++        json!({"cat":"a","d":["1"]}),
++        json!({"cat":["b","b"]}),
++    ]);
++    let mixed = ok(
++        &repeated,
++        json!({"c":{"composite":{"size":10,"sources":[
++            {"c":{"terms":{"field":"cat"}}},{"d":{"terms":{"field":"d","missing_bucket":true}}}]}}}),
++    );
++    ::std::assert_eq!(
++        keys_and_counts(&mixed["c"]),
++        json!([[{"c":"a","d":"1.00"}, 2], [{"c":"b","d":null}, 1]])
 +    );
 +    let resumed = ok(
 +        &s,
@@ -526,10 +654,55 @@ index 0000000..461e198
 +            "{cursor}"
 +        );
 +    }
++    let tick = crate::TICK;
++    let negative = ::std::format!("-{tick}");
++    let zero = "0.00000000000000000000000000000000000000";
++    let fine = crate::reports::rows(38, &[&[tick], &["0"], &[negative.as_str()]], false);
++    for (order, cursor) in [
++        ("asc", ::std::format!("decimal:{negative}")),
++        ("desc", ::std::format!("decimal:{tick}")),
++    ] {
++        let page = ok(
++            &fine,
++            json!({"c":{"composite":{"size":1,"after":{"p":cursor},
++                "sources":[{"p":{"terms":{"field":"amount","order":order}}}]}}}),
++        );
++        ::std::assert_eq!(
++            keys_and_counts(&page["c"]),
++            json!([[{"p":zero}, 1]]),
++            "{cursor}"
++        );
++        ::std::assert_eq!(
++            page["c"]["after_key"]["p"],
++            ::std::format!("decimal:{zero}")
++        );
++    }
++}
++
++// Shards may run the previous release during a rollout. The same fixture is pinned in
++// src/aggregation/intermediate_agg_result.rs (test_deserialize_legacy_postcard_term_result).
++fn earlier_release_results_stay_readable() {
++    const POSTCARD_FIXTURE: &[u8] = &[
++        1, 1, 116, 0, 2, 1, 5, 0, 1, 1, 1, 104, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 4,
++    ];
++    let partial: tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults =
++        postcard::from_bytes(POSTCARD_FIXTURE).unwrap();
++    let req: Aggregations = serde_json::from_value(json!({"t":{"terms":{"field":"id"},
++        "aggs":{"h":{"histogram":{"field":"qty","interval":1}}}}}))
++    .unwrap();
++    let out =
++        serde_json::to_value(partial.into_final_result(req, Default::default()).unwrap()).unwrap();
++    let bucket = &out["t"]["buckets"][0];
++    ::std::assert_eq!(bucket["key"], json!(0));
++    ::std::assert_eq!(bucket["doc_count"], json!(1));
++    ::std::assert_eq!(out["t"]["sum_other_doc_count"], json!(3));
++    ::std::assert_eq!(bucket["h"]["buckets"][0]["key"].as_f64(), Some(0.0));
++    ::std::assert_eq!(bucket["h"]["buckets"][0]["doc_count"], json!(2));
 +}
 +
 +// terms_count_documents_and_order_before_truncating
 +pub(crate) fn decimal_terms_follow_every_order() {
++    earlier_release_results_stay_readable();
 +    let s = index(&[
 +        json!({"d":["1"]}),
 +        json!({"d":["1.00","3"]}),
@@ -573,6 +746,34 @@ index 0000000..461e198
 +            "{direction}, merged"
 +        );
 +    }
++    // Documents in the buckets cut off by `size` are reported as other documents.
++    for (direction, other) in [("asc", 7), ("desc", 6)] {
++        let out = ok(
++            &whole,
++            json!({"t":{"terms":{"field":"d","size":2,"order":{"_key":direction}}}}),
++        );
++        ::std::assert_eq!(
++            out["t"]["buckets"].as_array().unwrap().len(),
++            2,
++            "{direction}"
++        );
++        ::std::assert_eq!(out["t"]["sum_other_doc_count"], other, "{direction}");
++    }
++    // A coordinator prunes by the numeric key, not by its text.
++    for (direction, low, high, first) in
++        [("desc", "9", "10", "10.00"), ("asc", "-1", "-10", "-10.00")]
++    {
++        let (a, b) = (index(&[json!({"d":[low]})]), index(&[json!({"d":[high]})]));
++        let req = json!({"t":{"terms":{"field":"d","size":1,"segment_size":1,
++            "order":{"_key":direction}}}});
++        for shards in [[&a, &b], [&b, &a]] {
++            ::std::assert_eq!(
++                keys_and_counts(&merged(&shards, req.clone(), true)["t"]),
++                json!([[first, 1]]),
++                "{direction}"
++            );
++        }
++    }
 +}
 +
 +// reports::one_cent_decides_the_order_of_large_nested_prices
@@ -599,6 +800,19 @@ index 0000000..461e198
 +            expected,
 +            "multi_terms {direction}"
 +        );
++        for metric in ["s.sum", "s.min", "s.max", "s.avg"] {
++            let cut = ok(
++                &close,
++                json!({"t":{"multi_terms":{"terms":[{"field":"cat"},{"field":"kind"}],
++                    "order":{(metric):direction},"size":1,"segment_size":1},
++                    "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++            );
++            ::std::assert_eq!(
++                leading_keys(&cut["t"]),
++                [expected[0]],
++                "multi_terms {metric} cutoff {direction}"
++            );
++        }
 +        let totals = ok(
 +            &wide,
 +            json!({"t":{"terms":{"field":"cat","order":{"s.sum":direction}},
@@ -606,13 +820,27 @@ index 0000000..461e198
 +        );
 +        ::std::assert_eq!(leading_keys(&totals["t"]), expected, "sum {direction}");
 +    }
++    // A category without any price ranks below every priced one, as with `stats`.
++    let gaps = index(&[
++        json!({"cat":"a","d":["1.00"]}),
++        json!({"cat":"b","d":["-2.00"]}),
++        json!({"cat":"n"}),
++    ]);
++    for metric in ["s.max", "s.min"] {
++        let out = ok(
++            &gaps,
++            json!({"t":{"terms":{"field":"cat","order":{(metric):"desc"}},
++                "aggs":{"s":{"decimal_stats":{"field":"d"}}}}}),
++        );
++        ::std::assert_eq!(leading_keys(&out["t"]), ["a", "b", "n"], "{metric}");
++    }
 +}
 diff --git a/tests/decimal_cases_0a499e/facets.rs b/tests/decimal_cases_0a499e/facets.rs
 new file mode 100644
-index 0000000..a19876c
+index 0000000..43f9104
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/facets.rs
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,436 @@
 +use tantivy::{IndexSettings, IndexSortByField};
 +
 +use super::*;
@@ -641,6 +869,7 @@ index 0000000..a19876c
 +        {"key":"premium","from":NEXT},
 +        {"key":"below","to":"-10"},
 +        {"key":"central","from":"-2.500","to":"2.5"},
++        {"key":"again","from":"-2.5","to":"2.50"},
 +        {"key":"empty","from":"11","to":"12"},
 +        {"key":"overlap","from":"-10","to":"0.01"},
 +        {"key":"one cent","from":CENT,"to":NEXT},
@@ -648,12 +877,33 @@ index 0000000..a19876c
 +    for field in ["column", "price"] {
 +        let req = json!({"prices":{"decimal_range":{"field":field,"ranges":ranges}}});
 +        let result = collect(&[&s], &req);
++        // Reporting the bounds of a band is optional. Reported bounds are JSON decimals.
++        let bands = result["prices"]["buckets"].as_array().unwrap();
++        for (band, name, bound) in [
++            (0, "from", NEXT),
++            (1, "to", "-10.00"),
++            (2, "from", "-2.50"),
++            (2, "to", "2.50"),
++            (3, "from", "-2.50"),
++            (3, "to", "2.50"),
++            (4, "from", "11.00"),
++            (4, "to", "12.00"),
++            (5, "from", "-10.00"),
++            (5, "to", "0.01"),
++            (6, "from", CENT),
++            (6, "to", NEXT),
++        ] {
++            if let Some(reported) = bands[band].get(name) {
++                ::std::assert_eq!(reported, &json!(bound), "{} {name}", bands[band]["key"]);
++            }
++        }
 +        ::std::assert_eq!(
 +            keys_and_counts(result),
 +            json!([
 +                ["premium", 2],
 +                ["below", 1],
 +                ["central", 4],
++                ["again", 4],
 +                ["empty", 0],
 +                ["overlap", 5],
 +                ["one cent", 1]
@@ -963,23 +1213,76 @@ index 0000000..a19876c
 +    check_segments(::std::vec![::std::vec![1, 8, 6, 4, 7, 9, 3, 2, 5]]);
 +}
 +
++// Segments that each hold one price, with no document missing it, merged against the order.
++fn presort_single_prices(order: Order) {
++    let settings = IndexSettings {
++        sort_by_field: Some(IndexSortByField {
++            field: "price".to_owned(),
++            order,
++        }),
++        ..Default::default()
++    };
++    let index = Index::builder()
++        .schema(prices())
++        .settings(settings)
++        .create_in_ram()
++        .unwrap();
++    let mut w = writer(&index);
++    for (number, raw) in ["5.00", "1.00", "3.00", "4.00"].iter().enumerate() {
++        w.add_document(parse_doc(
++            &index.schema(),
++            json!({"id":number,"price":[raw]}),
++        ))
++        .unwrap();
++        w.commit().unwrap();
++    }
++    let s = searcher(&index);
++    let mut segments: Vec<_> = s
++        .segment_readers()
++        .iter()
++        .map(|seg| {
++            let first = seg.fast_fields().decimal("price").unwrap().first(0);
++            (first, seg.segment_id())
++        })
++        .collect();
++    segments.sort_by_key(|pair| pair.0);
++    if order == Order::Asc {
++        segments.reverse();
++    }
++    let ids: Vec<_> = segments.iter().map(|pair| pair.1).collect();
++    w.merge(&ids).wait().unwrap();
++    w.wait_merging_threads().unwrap();
++    let s = searcher(&index);
++    ::std::assert_eq!(s.segment_readers().len(), 1);
++    let seg = &s.segment_readers()[0];
++    let col = seg.fast_fields().decimal("price").unwrap();
++    let physical: Vec<_> = seg.doc_ids_alive().map(|doc| col.first(doc)).collect();
++    let mut expected = ::std::vec![Some(100), Some(300), Some(400), Some(500)];
++    if order == Order::Desc {
++        expected.reverse();
++    }
++    ::std::assert_eq!(physical, expected);
++}
++
 +#[test]
 +fn ascending_decimal_index_order_survives_an_interleaving_merge() {
 +    presort(Order::Asc);
++    presort_single_prices(Order::Asc);
 +    record_completion("facets::ascending_decimal_index_order_survives_an_interleaving_merge");
 +}
 +
 +#[test]
 +fn descending_decimal_index_order_survives_an_interleaving_merge() {
 +    presort(Order::Desc);
++    presort_single_prices(Order::Desc);
 +    record_completion("facets::descending_decimal_index_order_survives_an_interleaving_merge");
 +}
 diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
 new file mode 100644
-index 0000000..7329e2d
+index 0000000..9c916da
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/main.rs
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,903 @@
 +mod edges;
 +mod facets;
 +mod paging;
@@ -1096,6 +1399,13 @@ index 0000000..7329e2d
 +            "{raw} at scale {scale}"
 +        );
 +    }
++    // A field scale outside 0..=38 cannot reach an index either.
++    let created = ::std::panic::catch_unwind(|| {
++        let mut b = Schema::builder();
++        b.add_decimal_field("x", 39, FAST);
++        Index::create_in_ram(b.build())
++    });
++    ::std::assert!(created.is_err());
 +    record_completion("parse_rejects_out_of_range_scales_and_coefficients");
 +}
 +
@@ -1399,6 +1709,8 @@ index 0000000..7329e2d
 +        ::std::assert!(fast.decimal("post").is_err());
 +        ::std::assert!(fast.ip_addr("price").is_err());
 +    }
++    // Reports that read every fast column include the decimal ones.
++    ::std::assert!(s.space_usage().unwrap().total().get_bytes() > 0);
 +    record_completion("sparse_columns_keep_order_and_duplicates_separate_from_storage");
 +}
 +
@@ -1577,6 +1889,14 @@ index 0000000..7329e2d
 +        check(s, "column:[-10 TO -2.5]", &[10]);
 +        check(s, "post:[-10 TO -2.5]", &[10]);
 +        check(s, &::std::format!("price:{{{CENT} TO {NEXT}]"), &[3]);
++        for field in ["price", "column"] {
++            check(
++                s,
++                &::std::format!("{field}:[{MIN} TO {MAX}]"),
++                &[1, 3, 4, 5, 6, 8, 9, 10],
++            );
++        }
++        ::std::assert_eq!(sorted_ids(s, "price", Order::Asc, 3), [6, 10, 4]);
 +        ::std::assert_eq!(
 +            sorted_ids(s, "price", Order::Asc, 20),
 +            [6, 10, 4, 5, 9, 8, 3, 1, 0]
@@ -1611,6 +1931,20 @@ index 0000000..7329e2d
 +    let index = Index::open_in_dir(dir.path()).unwrap();
 +    ::std::assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
 +    check_remaining(&searcher(&index));
++    // Deleting every priced row and merging again leaves an empty column that can still be read.
++    let mut w = writer(&index);
++    let id_field = index.schema().get_field("id").unwrap();
++    for row in [1u64, 3, 4, 5, 6, 8, 9, 10] {
++        w.delete_term(Term::from_field_u64(id_field, row));
++    }
++    w.commit().unwrap();
++    w.merge(&index.searchable_segment_ids().unwrap())
++        .wait()
++        .unwrap();
++    w.wait_merging_threads().unwrap();
++    let s = searcher(&index);
++    verify_live_rows(&s, &[0]);
++    ::std::assert_eq!(sorted_ids(&s, "price", Order::Asc, 20), [0]);
 +    record_completion("delete_by_decimal_then_merge_and_reopen");
 +}
 +
@@ -1674,6 +2008,22 @@ index 0000000..7329e2d
 +    let tag_values = tags[0].open_u64_lenient().unwrap().unwrap();
 +    ::std::assert_eq!(tag_values.values_for_doc(0).collect::<Vec<_>>(), [40]);
 +    ::std::assert_eq!(tag_values.values_for_doc(1).collect::<Vec<_>>(), [42]);
++
++    // The same holds for an array value that holds one price of another scale.
++    let mut scratch = TantivyDocument::default();
++    scratch.add_decimal(price, Decimal::parse("1.00", 2).unwrap());
++    scratch.add_decimal(price, Decimal::parse("1.100", 3).unwrap());
++    let elements = scratch
++        .get_all(price)
++        .map(|value| OwnedValue::from(value.as_value()))
++        .collect();
++    let mut listed = TantivyDocument::default();
++    listed.add_u64(tag, 43);
++    listed.add_field_value(price, &OwnedValue::Array(elements));
++    let mut fields =
++        FastFieldsWriter::from_schema_and_tokenizer_manager(&schema, TokenizerManager::new())
++            .unwrap();
++    ::std::assert!(fields.add_document(&listed).is_err());
 +
 +    // The asynchronous index writer may defer rejection until commit.
 +    let index = Index::create_in_ram(schema);
@@ -1803,6 +2153,29 @@ index 0000000..7329e2d
 +                "{field} {raw}"
 +            );
 +        }
++    }
++    // An array of typed prices is checked element by element.
++    for field in ["column", "archived"] {
++        let destination = Index::create_in_ram(if field == "archived" {
++            store_only.clone()
++        } else {
++            prices()
++        });
++        let target = destination.schema().get_field(field).unwrap();
++        let mut scratch = TantivyDocument::default();
++        scratch.add_decimal(target, Decimal::parse("1.10", 2).unwrap());
++        scratch.add_decimal(target, Decimal::parse("1.100", 3).unwrap());
++        let elements = scratch
++            .get_all(target)
++            .map(|value| OwnedValue::from(value.as_value()))
++            .collect();
++        let mut doc = TantivyDocument::default();
++        doc.add_field_value(target, &OwnedValue::Array(elements));
++        let mut w = writer(&destination);
++        ::std::assert!(
++            w.add_document(doc).and_then(|_| w.commit()).is_err(),
++            "{field} array"
++        );
 +    }
 +}
 +
