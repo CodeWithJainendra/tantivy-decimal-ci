@@ -87,7 +87,8 @@ jobs:
       matrix:
         name: [good, count-only, f64-keys, m1-range-empty, m2-hist-empty, m3-hist-parent, m4-composite-multi,
                m5-terms-key-only, m6-multi-f64, m7-wide-equal, m8-key-cutoff, m9-terms-f64, merge-none,
-               n1-sparse-limit, n2-filter-empty, v28-missing-ignored, v28-missing-unchecked]
+               n1-sparse-limit, n2-filter-empty, v28-missing-ignored, v28-missing-unchecked,
+               m10-neg-avg, m11-long-zeros, m12-composite-nodedup]
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install "$TOOLCHAIN" --profile minimal

@@ -1057,27 +1057,37 @@ index 19d2955..96a056c 100644
 +            )?,
              // assume the column's type is ordered after the after_key's type
 diff --git a/src/aggregation/bucket/composite/collector.rs b/src/aggregation/bucket/composite/collector.rs
-index 9e664d6..3b1ff7a 100644
+index 9e664d6..d9cc8da 100644
 --- a/src/aggregation/bucket/composite/collector.rs
 +++ b/src/aggregation/bucket/composite/collector.rs
 @@ -28,2 +28,3 @@
  use crate::aggregation::BucketId;
 +use crate::schema::Decimal;
  use crate::TantivyError;
-@@ -33,2 +34,3 @@
-     count: u32,
-+    last_doc: crate::DocId,
-     bucket_id: BucketId,
-@@ -151,4 +153,8 @@
+@@ -123,2 +124,5 @@
+     num_sources: usize,
++    /// Last document counted in each bucket, by bucket id. Used only when a source is
++    /// decimal, so that the buckets of other requests stay as small as before.
++    last_doc_by_bucket: Vec<crate::DocId>,
+ }
+@@ -151,4 +155,8 @@
  
 +        // Decimal terms count documents once per composite key. Preserve the
 +        // existing occurrence counts for requests with no decimal source.
 +        let has_decimal_source = self.req_data.decimal_scales.iter().any(Option::is_some);
          for doc in docs {
              let mut visitor = CompositeKeyVisitor {
-+                has_decimal_source,
++                last_doc_by_bucket: has_decimal_source.then_some(&mut self.last_doc_by_bucket),
                  doc_id: *doc,
-@@ -236,2 +242,7 @@
+@@ -210,2 +218,3 @@
+         self.parent_buckets[parent_bucket_id as usize].memory_consumption()
++            + (self.last_doc_by_bucket.capacity() * mem::size_of::<crate::DocId>()) as u64
+     }
+@@ -227,2 +236,3 @@
+             num_sources,
++            last_doc_by_bucket: Vec::new(),
+         })
+@@ -236,2 +246,7 @@
      ) -> crate::Result<IntermediateCompositeBucketResult> {
 +        // A parent such as a named band or filter can emit a bucket
 +        // without ever collecting a document for this child.
@@ -1085,7 +1095,7 @@ index 9e664d6..3b1ff7a 100644
 +            return Ok(IntermediateCompositeBucketResult::empty(&self.req_data.req));
 +        }
          let empty_map = DynArrayHeapMap::try_new(self.num_sources)?;
-@@ -270,13 +281,3 @@
+@@ -270,13 +285,3 @@
              entries: dict,
 -            target_size: composite_data.req.size,
 -            orders: composite_data
@@ -1100,50 +1110,48 @@ index 9e664d6..3b1ff7a 100644
 -                .collect(),
 +            ..IntermediateCompositeBucketResult::empty(&composite_data.req)
          })
-@@ -323,2 +324,3 @@
+@@ -323,2 +328,3 @@
      doc_id: crate::DocId,
-+    has_decimal_source: bool,
++    mut last_doc_by_bucket: Option<&mut Vec<crate::DocId>>,
      limit_num_buckets: usize,
-@@ -330,2 +332,8 @@
+@@ -330,2 +336,14 @@
      let mut record_in_bucket = |bucket: &mut CompositeBucketCollector| {
 +        // One document's Cartesian product is visited together. Repeated
 +        // values can reach the same key more than once, even nonconsecutively.
-+        if has_decimal_source && bucket.last_doc == doc_id {
-+            return;
++        if let Some(last_doc_by_bucket) = last_doc_by_bucket.as_deref_mut() {
++            let idx = bucket.bucket_id as usize;
++            if last_doc_by_bucket.len() <= idx {
++                last_doc_by_bucket.resize(idx + 1, crate::TERMINATED);
++            }
++            if last_doc_by_bucket[idx] == doc_id {
++                return;
++            }
++            last_doc_by_bucket[idx] = doc_id;
 +        }
-+        bucket.last_doc = doc_id;
          bucket.count += 1;
-@@ -340,2 +348,3 @@
-             count: 0,
-+            last_doc: crate::TERMINATED,
-             bucket_id: bucket_id_provider.next_bucket_id(),
-@@ -358,2 +367,3 @@
-                 count: 0,
-+                last_doc: crate::TERMINATED,
-                 bucket_id: bucket_id_provider.next_bucket_id(),
-@@ -379,2 +389,3 @@
+@@ -379,2 +397,3 @@
                  &agg_data.composite_accessors[idx].accessors,
 +                agg_data.decimal_scales[idx],
              )
-@@ -388,2 +399,3 @@
+@@ -388,2 +407,3 @@
      composite_accessors: &[CompositeAccessor],
 +    decimal_scale: Option<u8>,
  ) -> crate::Result<CompositeIntermediateKey> {
-@@ -407,3 +419,3 @@
+@@ -407,3 +427,3 @@
              } = &composite_accessors[decoded_accessor_idx as usize];
 -            resolve_term(val, column_type, str_dict_column, column)?
 +            resolve_term(val, column_type, str_dict_column, column, decimal_scale)?
          }
-@@ -425,2 +437,3 @@
+@@ -425,2 +445,3 @@
      column: &Column,
 +    decimal_scale: Option<u8>,
  ) -> crate::Result<CompositeIntermediateKey> {
-@@ -444,3 +457,3 @@
+@@ -444,3 +465,3 @@
          CompositeIntermediateKey::Bool(val)
 -    } else if *column_type == ColumnType::IpAddr {
 +    } else if matches!(column_type, ColumnType::IpAddr | ColumnType::Decimal) {
          let compact_space_accessor = column
-@@ -455,4 +468,13 @@
+@@ -455,4 +476,13 @@
          let val: u128 = compact_space_accessor.compact_to_u128(val as u32);
 -        let val = Ipv6Addr::from_u128(val);
 -        CompositeIntermediateKey::IpAddr(val)
@@ -1159,14 +1167,25 @@ index 9e664d6..3b1ff7a 100644
 +            CompositeIntermediateKey::IpAddr(Ipv6Addr::from_u128(val))
 +        }
      } else if *column_type == ColumnType::U64 {
-@@ -479,2 +501,3 @@
+@@ -479,2 +509,3 @@
  struct CompositeKeyVisitor<'a> {
-+    has_decimal_source: bool,
++    last_doc_by_bucket: Option<&'a mut Vec<crate::DocId>>,
      doc_id: crate::DocId,
-@@ -499,2 +522,3 @@
+@@ -499,2 +530,3 @@
                      self.doc_id,
-+                    self.has_decimal_source,
++                    self.last_doc_by_bucket.as_deref_mut(),
                      self.composite_agg_data.req.size as usize,
+@@ -644 +676,10 @@
+ }
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn composite_buckets_stay_small() {
++        // One per composite key; decimal de-duplication is kept outside the bucket.
++        assert_eq!(std::mem::size_of::<super::CompositeBucketCollector>(), 8);
++    }
++}
 diff --git a/src/aggregation/bucket/composite/mod.rs b/src/aggregation/bucket/composite/mod.rs
 index b7e5dd7..dd8f7d9 100644
 --- a/src/aggregation/bucket/composite/mod.rs

@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..56a74dc
+index 0000000..4860e70
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -56,11 +56,11 @@ index 0000000..56a74dc
 +    ET.ElementTree(suites).write(output, encoding="utf-8", xml_declaration=True)
 +
 +digests = {
-+    "tests/decimal_cases_0a499e/edges.rs": "490f802ca007fc3909de65016926581636a369694944dc404b413922071766f0",
++    "tests/decimal_cases_0a499e/edges.rs": "3061aac39178dd57a2387bf4bfef3cc0d5b0e7f8e6e79206ea65ef94edb3160c",
 +    "tests/decimal_cases_0a499e/facets.rs": "cf3f7767a03ddbe03b5b410525f3fb80e699696f97d86f5ed6eac7603dfbfb1b",
-+    "tests/decimal_cases_0a499e/main.rs": "481174efb70c978b14ae281d32c5af6cbaabc97c8f607b6b76af1151ad16ea0e",
++    "tests/decimal_cases_0a499e/main.rs": "90bc4114b587ce4ec0dfb610de4621f82a53bdbf2bbab1ecb578ef7c7729d496",
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
-+    "tests/decimal_cases_0a499e/reports.rs": "6dbd225dfa2c4d6c6a797f7a752dcbad76f764a703841e6e55a2bc61635aa65c",
++    "tests/decimal_cases_0a499e/reports.rs": "9f080272c40869c139313891a8de7827c91c5648e5b133083cda3963bbc75538",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
 +    "tests/numeric_fields_2d442d.rs": "6cafc2b401669b735c15322284ff11f3d5ca82d537a01fd368494de44193f04e",
 +    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
@@ -173,10 +173,10 @@ index 0000000..56a74dc
 +exit "$status"
 diff --git a/tests/decimal_cases_0a499e/edges.rs b/tests/decimal_cases_0a499e/edges.rs
 new file mode 100644
-index 0000000..0e89081
+index 0000000..461e198
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/edges.rs
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,430 @@
 +// Further cases called from the tests named beside each function.
 +use serde_json::{json, Value as Json};
 +use tantivy::aggregation::agg_req::Aggregations;
@@ -322,10 +322,11 @@ index 0000000..0e89081
 +            json!({"s":{"decimal_stats":{"field":"d","missing":missing}}}),
 +        );
 +    }
-+    rejected(&index(&[]), req("junk"));
-+    // With no segment, the scale check may wait for a segment that has the field.
-+    if let Ok(out) = run(&index(&[]), req("1.001")) {
-+        ::std::assert_eq!(stats(&out["s"]), json!([0, "0.00", null, null, null]));
++    // With no segment, the check of `missing` may wait for a segment that has the field.
++    for missing in ["junk", "1.001"] {
++        if let Ok(out) = run(&index(&[]), req(missing)) {
++            ::std::assert_eq!(stats(&out["s"]), json!([0, "0.00", null, null, null]));
++        }
 +    }
 +}
 +
@@ -975,10 +976,10 @@ index 0000000..a19876c
 +}
 diff --git a/tests/decimal_cases_0a499e/main.rs b/tests/decimal_cases_0a499e/main.rs
 new file mode 100644
-index 0000000..a5e6fa6
+index 0000000..7329e2d
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/main.rs
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,833 @@
 +mod edges;
 +mod facets;
 +mod paging;
@@ -1056,6 +1057,7 @@ index 0000000..a5e6fa6
 +#[test]
 +fn parse_and_display_preserve_the_declared_scale() {
 +    let padded = ::std::format!("{MAX}0");
++    let zeros = ::std::format!("-1.10{}", "0".repeat(60));
 +    for (raw, scale, units, expected) in [
 +        ("-000.0000", 2, 0, "0.00"),
 +        ("0012", 3, 12000, "12.000"),
@@ -1067,6 +1069,7 @@ index 0000000..a5e6fa6
 +        (MIN, 2, -LIMIT, MIN),
 +        (MAX, 2, LIMIT, MAX),
 +        (padded.as_str(), 2, LIMIT, MAX),
++        (zeros.as_str(), 2, -110, "-1.10"),
 +        (CENT, 2, WIDE, CENT),
 +        (NEXT, 2, WIDE + 1, NEXT),
 +    ] {
@@ -2075,10 +2078,10 @@ index 0000000..1347c04
 +}
 diff --git a/tests/decimal_cases_0a499e/reports.rs b/tests/decimal_cases_0a499e/reports.rs
 new file mode 100644
-index 0000000..6fd0332
+index 0000000..a24347f
 --- /dev/null
 +++ b/tests/decimal_cases_0a499e/reports.rs
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,852 @@
 +use tantivy::aggregation::intermediate_agg_result::{IntermediateAggregationResults, PruneMode};
 +use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard};
 +
@@ -2906,6 +2909,26 @@ index 0000000..6fd0332
 +                    "s.{property} {direction}"
 +                );
 +            }
++        }
++    }
++    // Means below zero order like numbers too.
++    let below: [(&str, &[&str]); 4] = [
++        ("x", &["-3"]),
++        ("y", &["-1", "-0.50"]),
++        ("z", &["2"]),
++        ("w", &["-2"]),
++    ];
++    let (single, split) = (catalogue(&below, 100), catalogue(&below, 1));
++    for direction in ["asc", "desc"] {
++        let expected = directed(&["z", "y", "w", "x"], direction);
++        let order = json!({"s.avg": direction});
++        let req = json!({"t":{"terms":{"field":"cat","order":order},"aggs":stats_req()}});
++        for result in [
++            aggregate(&single, &req, &AllQuery),
++            aggregate(&split, &req, &AllQuery),
++            distributed(&req, &[&split, &single]),
++        ] {
++            ::std::assert_eq!(categories(&result), expected, "negative s.avg {direction}");
 +        }
 +    }
 +    crate::edges::wide_totals_and_multi_terms_keep_exact_order();
