@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..3e63f79
+index 0000000..0cf25d6
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -62,7 +62,7 @@ index 0000000..3e63f79
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
 +    "tests/decimal_cases_0a499e/reports.rs": "091381ad87f82a075de03a3eb89b76936347eeab04b1cc482a95a584cc223400",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
-+    "tests/numeric_fields_2d442d.rs": "6cafc2b401669b735c15322284ff11f3d5ca82d537a01fd368494de44193f04e",
++    "tests/numeric_fields_2d442d.rs": "90916ab95553ae73fa2250d1e9e300c3facf2f74683c761cc9b05ff4652c7489",
 +    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
 +}
 +for rel, digest in digests.items():
@@ -3856,10 +3856,10 @@ index 0000000..bec60a8
 +}
 diff --git a/tests/numeric_fields_2d442d.rs b/tests/numeric_fields_2d442d.rs
 new file mode 100644
-index 0000000..aff70e0
+index 0000000..dae3811
 --- /dev/null
 +++ b/tests/numeric_fields_2d442d.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,237 @@
 +// Public integration checks for the existing numeric paths shared by decimal fields.
 +use std::net::Ipv6Addr;
 +
@@ -3871,7 +3871,7 @@ index 0000000..aff70e0
 +use tantivy::merge_policy::NoMergePolicy;
 +use tantivy::query::{AllQuery, QueryParser};
 +use tantivy::schema::{Schema, TantivyDocument, Term, Value, FAST, INDEXED, STORED};
-+use tantivy::{Index, Order, Searcher};
++use tantivy::{Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
 +
 +fn records(merge: bool) -> Searcher {
 +    let mut builder = Schema::builder();
@@ -4025,4 +4025,75 @@ index 0000000..aff70e0
 +        .map(|v| v["key"].as_u64().unwrap())
 +        .collect::<Vec<_>>();
 +    ::std::assert_eq!(keys, [0, 2, 3]);
++}
++
++#[test]
++fn top_hits_on_an_integer_field_rank_missing_values_first() {
++    let mut builder = Schema::builder();
++    let score = builder.add_u64_field("score", FAST);
++    let index = Index::create_in_ram(builder.build());
++    let mut w: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
++    for value in [Some(5), None, Some(1)] {
++        let mut doc = TantivyDocument::default();
++        if let Some(v) = value {
++            doc.add_u64(score, v);
++        }
++        w.add_document(doc).unwrap();
++    }
++    w.commit().unwrap();
++    let s = index.reader().unwrap().searcher();
++    for (direction, expected) in [
++        ("asc", json!([[null], [1], [5]])),
++        ("desc", json!([[null], [5], [1]])),
++    ] {
++        let result = report(
++            &s,
++            json!({"t":{"top_hits":{"size":3,"sort":[{"score":direction}]}}}),
++        );
++        let sorts = result["t"]["hits"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|hit| hit["sort"].clone())
++            .collect::<Vec<_>>();
++        ::std::assert_eq!(Json::Array(sorts), expected, "{direction}");
++    }
++}
++
++#[test]
++fn merging_a_descending_integer_index_keeps_missing_values_last() {
++    let mut builder = Schema::builder();
++    let value = builder.add_u64_field("value", FAST | INDEXED);
++    let index = Index::builder()
++        .schema(builder.build())
++        .settings(IndexSettings {
++            sort_by_field: Some(IndexSortByField {
++                field: "value".to_string(),
++                order: Order::Desc,
++            }),
++            ..Default::default()
++        })
++        .create_in_ram()
++        .unwrap();
++    let mut w: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
++    w.set_merge_policy(Box::new(NoMergePolicy));
++    for segment in [[Some(0), None], [Some(3), None]] {
++        for v in segment {
++            let mut doc = TantivyDocument::default();
++            if let Some(v) = v {
++                doc.add_u64(value, v);
++            }
++            w.add_document(doc).unwrap();
++        }
++        w.commit().unwrap();
++    }
++    w.merge(&index.searchable_segment_ids().unwrap())
++        .wait()
++        .unwrap();
++    w.wait_merging_threads().unwrap();
++    let s = index.reader().unwrap().searcher();
++    ::std::assert_eq!(s.segment_readers().len(), 1);
++    let column = s.segment_reader(0).fast_fields().u64("value").unwrap();
++    let values = (0..4).map(|row| column.first(row)).collect::<Vec<_>>();
++    ::std::assert_eq!(values, [Some(3), Some(0), None, None]);
 +}

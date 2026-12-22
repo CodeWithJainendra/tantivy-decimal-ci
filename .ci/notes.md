@@ -96,3 +96,7 @@ Changes since v28m, from the v28m CI round:
 ## Round v28q (supersedes v28p)
 
 - Test Quality v28p candidate edit applied unchanged (COERCE cell removed, trailing-zero literals in every entry point, empty-price ordering in both directions). solution.patch unchanged (c1d899ea).
+
+## Round v28r (supersedes v28q)
+
+- Two base-mode cells added to tests/numeric_fields_2d442d.rs: top_hits on a u64 field ranks the missing document first in both directions; merging a desc-sorted u64 index keeps descending order with missing values last. Both pass on base and gold. Solution unchanged.
