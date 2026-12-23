@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..5c3f705
+index 0000000..2d27273
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -62,7 +62,7 @@ index 0000000..5c3f705
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
 +    "tests/decimal_cases_0a499e/reports.rs": "091381ad87f82a075de03a3eb89b76936347eeab04b1cc482a95a584cc223400",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
-+    "tests/numeric_fields_2d442d.rs": "e85b83741bb0d59f1c9464cb5f3f5fd95d71cae6ab627510cf966407a7c0102a",
++    "tests/numeric_fields_2d442d.rs": "0933083083b562f980c67a2f21170d97fcc9dc41789606eb7dfd4fe21ccc3da2",
 +    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
 +}
 +for rel, digest in digests.items():
@@ -3856,10 +3856,10 @@ index 0000000..bec60a8
 +}
 diff --git a/tests/numeric_fields_2d442d.rs b/tests/numeric_fields_2d442d.rs
 new file mode 100644
-index 0000000..cff546c
+index 0000000..9e14a95
 --- /dev/null
 +++ b/tests/numeric_fields_2d442d.rs
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,626 @@
 +// Public integration checks for the existing numeric paths shared by decimal fields.
 +use std::net::Ipv6Addr;
 +
@@ -3871,7 +3871,7 @@ index 0000000..cff546c
 +use tantivy::merge_policy::NoMergePolicy;
 +use tantivy::query::{AllQuery, ExistsQuery, QueryParser};
 +use tantivy::schema::{Schema, TantivyDocument, Term, Value, FAST, INDEXED, STORED, STRING, TEXT};
-+use tantivy::{Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
++use tantivy::{DateTime, Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
 +
 +fn records(merge: bool) -> Searcher {
 +    let mut builder = Schema::builder();
@@ -4112,6 +4112,9 @@ index 0000000..cff546c
 +    let f = b.add_f64_field("f", FAST | INDEXED);
 +    let c = b.add_text_field("c", STRING | FAST);
 +    let j = b.add_json_field("j", TEXT | FAST | STORED);
++    let at = b.add_date_field("at", FAST);
++    let flag = b.add_bool_field("flag", FAST);
++    let ip = b.add_ip_addr_field("ip", FAST);
 +    let index = Index::create_in_ram(b.build());
 +    let mut w: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
 +    w.set_merge_policy(Box::new(NoMergePolicy));
@@ -4137,6 +4140,12 @@ index 0000000..cff546c
 +        }
 +        d.add_text(c, cc);
 +        d.add_object(j, serde_json::from_value(jj.clone()).unwrap());
++        d.add_date(
++            at,
++            DateTime::from_timestamp_secs(1_700_000_000 + 60 * row as i64),
++        );
++        d.add_bool(flag, row % 3 == 0);
++        d.add_ip_addr(ip, Ipv6Addr::from(0xffff_0a00_0000 + row as u128));
 +        w.add_document(d).unwrap();
 +        if row == 3 {
 +            w.commit().unwrap();
@@ -4445,5 +4454,35 @@ index 0000000..cff546c
 +        let column = s.segment_reader(0).fast_fields().i64("value").unwrap();
 +        let values = (0..6).map(|row| column.first(row)).collect::<Vec<_>>();
 +        ::std::assert_eq!(values, expected, "{order:?}");
++    }
++}
++
++#[test]
++fn top_hits_return_every_fast_column_type() {
++    let request = json!({"t":{"top_hits":{"size":7,"sort":[{"id":"asc"}],
++        "docvalue_fields":["id","c","h","v","f","at","flag","ip"]}}});
++    let expected = json!([
++        {"at": ["2023-11-14T22:13:20Z"], "c": ["x"], "f": [1.5], "flag": [true], "h": [7], "id": [0], "ip": ["10.0.0.0"], "v": [10]},
++        {"at": ["2023-11-14T22:14:20Z"], "c": ["y"], "f": [-2.0], "flag": [false], "h": [7], "id": [1], "ip": ["10.0.0.1"], "v": [30]},
++        {"at": ["2023-11-14T22:15:20Z"], "c": ["x"], "f": [], "flag": [false], "h": [7], "id": [2], "ip": ["10.0.0.2"], "v": [20]},
++        {"at": ["2023-11-14T22:16:20Z"], "c": ["z"], "f": [0.25], "flag": [true], "h": [8], "id": [3], "ip": ["10.0.0.3"], "v": [12]},
++        {"at": ["2023-11-14T22:17:20Z"], "c": ["y"], "f": [9.0], "flag": [false], "h": [8], "id": [4], "ip": ["10.0.0.4"], "v": []},
++        {"at": ["2023-11-14T22:18:20Z"], "c": ["x"], "f": [3.0], "flag": [false], "h": [8], "id": [5], "ip": ["10.0.0.5"], "v": [-5]},
++        {"at": ["2023-11-14T22:19:20Z"], "c": ["z"], "f": [-7.5], "flag": [true], "h": [7], "id": [6], "ip": ["10.0.0.6"], "v": [25]}
++    ]);
++    for merge in [false, true] {
++        let s = catalog(merge);
++        for result in [
++            report(&s, request.clone()),
++            distributed(&s, request.clone()),
++        ] {
++            let fields = result["t"]["hits"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .map(|hit| hit["docvalue_fields"].clone())
++                .collect::<Vec<_>>();
++            ::std::assert_eq!(Json::Array(fields), expected, "merged={merge}");
++        }
 +    }
 +}

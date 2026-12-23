@@ -104,3 +104,7 @@ Changes since v28m, from the v28m CI round:
 ## Round v28s (supersedes v28r)
 
 - tests/numeric_fields_2d442d.rs (base mode) now has 18 cells: existing terms/multi_terms/nested ordering by avg/stats/sum/max in both directions, histogram/range/composite buckets and paging, top_hits order, erased sorts, numeric and JSON queries, fast values after merge, asc/desc sorted-index merges. Unmerged, merged and distributed results compared. All pass on base and gold. Solution unchanged.
+
+## Round v28t (supersedes v28s)
+
+- Base-mode cell: top_hits docvalue_fields for string, i64, f64, date, bool and ip fast fields. Solution unchanged.
