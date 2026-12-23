@@ -100,3 +100,7 @@ Changes since v28m, from the v28m CI round:
 ## Round v28r (supersedes v28q)
 
 - Two base-mode cells added to tests/numeric_fields_2d442d.rs: top_hits on a u64 field ranks the missing document first in both directions; merging a desc-sorted u64 index keeps descending order with missing values last. Both pass on base and gold. Solution unchanged.
+
+## Round v28s (supersedes v28r)
+
+- tests/numeric_fields_2d442d.rs (base mode) now has 18 cells: existing terms/multi_terms/nested ordering by avg/stats/sum/max in both directions, histogram/range/composite buckets and paging, top_hits order, erased sorts, numeric and JSON queries, fast values after merge, asc/desc sorted-index merges. Unmerged, merged and distributed results compared. All pass on base and gold. Solution unchanged.

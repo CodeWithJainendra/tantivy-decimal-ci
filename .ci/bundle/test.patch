@@ -1,6 +1,6 @@
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..0cf25d6
+index 0000000..5c3f705
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,167 @@
@@ -62,7 +62,7 @@ index 0000000..0cf25d6
 +    "tests/decimal_cases_0a499e/paging.rs": "d01ce696e474098727ae822ae2be16e5461117e4afd292aa79dea5a597c2abf2",
 +    "tests/decimal_cases_0a499e/reports.rs": "091381ad87f82a075de03a3eb89b76936347eeab04b1cc482a95a584cc223400",
 +    "tests/decimal_contract_ccccc4.rs": "85dc862093e5f54a3624d6a46e620410a7a7023954275375ee1aaf4a1b5c6cab",
-+    "tests/numeric_fields_2d442d.rs": "90916ab95553ae73fa2250d1e9e300c3facf2f74683c761cc9b05ff4652c7489",
++    "tests/numeric_fields_2d442d.rs": "e85b83741bb0d59f1c9464cb5f3f5fd95d71cae6ab627510cf966407a7c0102a",
 +    "sstable/tests/sstable_test.rs": "6d7a59f7907251d5f6ae4d18c1f2887514da54e44eb8d38e8812a3e6ee2137f4",
 +}
 +for rel, digest in digests.items():
@@ -3856,21 +3856,21 @@ index 0000000..bec60a8
 +}
 diff --git a/tests/numeric_fields_2d442d.rs b/tests/numeric_fields_2d442d.rs
 new file mode 100644
-index 0000000..dae3811
+index 0000000..cff546c
 --- /dev/null
 +++ b/tests/numeric_fields_2d442d.rs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,587 @@
 +// Public integration checks for the existing numeric paths shared by decimal fields.
 +use std::net::Ipv6Addr;
 +
 +use serde_json::{json, Value as Json};
 +use tantivy::aggregation::agg_req::Aggregations;
-+use tantivy::aggregation::AggregationCollector;
++use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
 +use tantivy::collector::sort_key::SortByErasedType;
 +use tantivy::collector::{Count, TopDocs};
 +use tantivy::merge_policy::NoMergePolicy;
-+use tantivy::query::{AllQuery, QueryParser};
-+use tantivy::schema::{Schema, TantivyDocument, Term, Value, FAST, INDEXED, STORED};
++use tantivy::query::{AllQuery, ExistsQuery, QueryParser};
++use tantivy::schema::{Schema, TantivyDocument, Term, Value, FAST, INDEXED, STORED, STRING, TEXT};
 +use tantivy::{Index, IndexSettings, IndexSortByField, IndexWriter, Order, Searcher};
 +
 +fn records(merge: bool) -> Searcher {
@@ -4096,4 +4096,354 @@ index 0000000..dae3811
 +    let column = s.segment_reader(0).fast_fields().u64("value").unwrap();
 +    let values = (0..4).map(|row| column.first(row)).collect::<Vec<_>>();
 +    ::std::assert_eq!(values, [Some(3), Some(0), None, None]);
++}
++
++// Existing numeric aggregations, sorts and queries, on unmerged and merged segments and through
++// the distributed collector.
++// group, h, v, f, c, j
++type Row = (u64, i64, Option<i64>, Option<f64>, &'static str, Json);
++
++fn catalog(merge: bool) -> Searcher {
++    let mut b = Schema::builder();
++    let id = b.add_u64_field("id", FAST | STORED | INDEXED);
++    let g = b.add_u64_field("g", FAST | INDEXED);
++    let h = b.add_i64_field("h", FAST);
++    let v = b.add_i64_field("v", FAST | INDEXED);
++    let f = b.add_f64_field("f", FAST | INDEXED);
++    let c = b.add_text_field("c", STRING | FAST);
++    let j = b.add_json_field("j", TEXT | FAST | STORED);
++    let index = Index::create_in_ram(b.build());
++    let mut w: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
++    w.set_merge_policy(Box::new(NoMergePolicy));
++    let rows: &[Row] = &[
++        (1, 7, Some(10), Some(1.5), "x", json!({"n": 3})),
++        (2, 7, Some(30), Some(-2.0), "y", json!({"n": 2.5})),
++        (3, 7, Some(20), None, "x", json!({"n": -4})),
++        (1, 8, Some(12), Some(0.25), "z", json!({"n": "s"})),
++        (5, 8, None, Some(9.0), "y", json!({})),
++        (2, 8, Some(-5), Some(3.0), "x", json!({"n": 18u64})),
++        (4, 7, Some(25), Some(-7.5), "z", json!({"n": 7})),
++    ];
++    for (row, (gg, hh, vv, ff, cc, jj)) in rows.iter().enumerate() {
++        let mut d = TantivyDocument::default();
++        d.add_u64(id, row as u64);
++        d.add_u64(g, *gg);
++        d.add_i64(h, *hh);
++        if let Some(x) = vv {
++            d.add_i64(v, *x);
++        }
++        if let Some(x) = ff {
++            d.add_f64(f, *x);
++        }
++        d.add_text(c, cc);
++        d.add_object(j, serde_json::from_value(jj.clone()).unwrap());
++        w.add_document(d).unwrap();
++        if row == 3 {
++            w.commit().unwrap();
++        }
++    }
++    w.commit().unwrap();
++    if merge {
++        w.merge(&index.searchable_segment_ids().unwrap())
++            .wait()
++            .unwrap();
++    }
++    w.wait_merging_threads().unwrap();
++    index.reader().unwrap().searcher()
++}
++
++fn distributed(s: &Searcher, request: Json) -> Json {
++    let aggs: Aggregations = serde_json::from_value(request).unwrap();
++    let collector = DistributedAggregationCollector::from_aggs(aggs.clone(), Default::default());
++    let result = s.search(&AllQuery, &collector).unwrap();
++    serde_json::to_value(result.into_final_result(aggs, Default::default()).unwrap()).unwrap()
++}
++
++// Bucket keys and counts in order (with nested buckets), and the ids of top hits.
++fn shape(result: &Json) -> Json {
++    let mut out = serde_json::Map::new();
++    for (name, agg) in result.as_object().unwrap() {
++        if let Some(buckets) = agg.get("buckets") {
++            let rows = buckets.as_array().unwrap().iter().map(|bucket| {
++                let mut rest = bucket.clone();
++                let rest = rest.as_object_mut().unwrap();
++                for k in [
++                    "key",
++                    "doc_count",
++                    "key_as_string",
++                    "from",
++                    "to",
++                    "from_as_string",
++                    "to_as_string",
++                ] {
++                    rest.remove(k);
++                }
++                let inner = shape(&Json::Object(rest.clone()));
++                let mut row = ::std::vec![bucket["key"].clone(), bucket["doc_count"].clone()];
++                if !inner.as_object().unwrap().is_empty() {
++                    row.push(inner);
++                }
++                Json::Array(row)
++            });
++            out.insert(name.clone(), Json::Array(rows.collect()));
++        } else if let Some(hits) = agg.get("hits") {
++            let ids = hits
++                .as_array()
++                .unwrap()
++                .iter()
++                .map(|hit| hit["docvalue_fields"]["id"][0].clone());
++            out.insert(name.clone(), Json::Array(ids.collect()));
++        }
++    }
++    Json::Object(out)
++}
++
++fn check_shapes(cases: &[(Json, Json)]) {
++    for merge in [false, true] {
++        let s = catalog(merge);
++        for (request, expected) in cases {
++            ::std::assert_eq!(
++                &shape(&report(&s, request.clone())),
++                expected,
++                "{request} merged={merge}"
++            );
++            ::std::assert_eq!(
++                &shape(&distributed(&s, request.clone())),
++                expected,
++                "{request} merged={merge}"
++            );
++        }
++    }
++}
++
++#[test]
++fn metric_ordered_terms_and_multi_terms_keep_their_order() {
++    check_shapes(&[
++        (
++            json!({"t":{"terms":{"field":"g","order":{"m":"desc"}},"aggs":{"m":{"avg":{"field":"v"}}}}}),
++            json!({"t": [[4, 1], [3, 1], [2, 2], [1, 2], [5, 1]]}),
++        ),
++        (
++            json!({"t":{"terms":{"field":"g","order":{"m":"asc"}},"aggs":{"m":{"avg":{"field":"v"}}}}}),
++            json!({"t": [[5, 1], [1, 2], [2, 2], [3, 1], [4, 1]]}),
++        ),
++        (
++            json!({"a":{"terms":{"field":"g","order":{"s.max":"desc"}},"aggs":{"s":{"stats":{"field":"v"}}}},
++                               "b":{"terms":{"field":"g","order":{"s.min":"asc"}},"aggs":{"s":{"stats":{"field":"f"}}}},
++                               "c":{"terms":{"field":"c","order":{"s.sum":"desc"}},"aggs":{"s":{"stats":{"field":"v"}}}},
++                               "d":{"terms":{"field":"c","order":{"s.avg":"asc"}},"aggs":{"s":{"stats":{"field":"f"}}}},
++                               "e":{"terms":{"field":"g","order":{"mx":"asc"},"size":2},"aggs":{"mx":{"max":{"field":"v"}}}},
++                               "k":{"terms":{"field":"v","order":{"_key":"desc"}}}}),
++            json!({"a": [[2, 2], [4, 1], [3, 1], [1, 2], [5, 1]], "b": [[3, 1], [4, 1], [2, 2], [1, 2], [5, 1]], "c": [["z", 2], ["y", 2], ["x", 3]], "d": [["z", 2], ["x", 3], ["y", 2]], "e": [[5, 1], [1, 2]], "k": [[30, 1], [25, 1], [20, 1], [12, 1], [10, 1], [-5, 1]]}),
++        ),
++        (
++            json!({"t":{"multi_terms":{"terms":[{"field":"g"},{"field":"h"}],"order":{"m":"desc"}},"aggs":{"m":{"avg":{"field":"v"}}}},
++                         "u":{"multi_terms":{"terms":[{"field":"g"},{"field":"h"}],"order":{"m":"asc"}},"aggs":{"m":{"avg":{"field":"v"}}}},
++                         "w":{"multi_terms":{"terms":[{"field":"c"},{"field":"h"}],"order":{"s.sum":"desc"}},"aggs":{"s":{"stats":{"field":"f"}}}}}),
++            json!({"t": [[[2, 7], 1], [[4, 7], 1], [[3, 7], 1], [[1, 8], 1], [[1, 7], 1], [[2, 8], 1], [[5, 8], 1]], "u": [[[5, 8], 1], [[2, 8], 1], [[1, 7], 1], [[1, 8], 1], [[3, 7], 1], [[4, 7], 1], [[2, 7], 1]], "w": [[["y", 8], 1], [["x", 8], 1], [["x", 7], 2], [["z", 8], 1], [["y", 7], 1], [["z", 7], 1]]}),
++        ),
++        (
++            json!({"o":{"terms":{"field":"h","order":{"_key":"asc"}},"aggs":{"i":{"terms":{"field":"g","order":{"m":"desc"}},"aggs":{"m":{"sum":{"field":"v"}}}}}}}),
++            json!({"o": [[7, 4, {"i": [[2, 1], [4, 1], [3, 1], [1, 1]]}], [8, 3, {"i": [[1, 1], [5, 1], [2, 1]]}]]}),
++        ),
++    ]);
++}
++
++#[test]
++fn histogram_range_and_composite_keep_their_buckets() {
++    check_shapes(&[
++        (
++            json!({"h":{"histogram":{"field":"v","interval":10,"min_doc_count":0,"extended_bounds":{"min":-20,"max":40}},"aggs":{"s":{"stats":{"field":"f"}}}},
++                        "hf":{"histogram":{"field":"f","interval":2.5,"offset":0.5}}}),
++            json!({"h": [[-20.0, 0], [-10.0, 1], [0.0, 0], [10.0, 2], [20.0, 2], [30.0, 1], [40.0, 0]], "hf": [[-9.5, 1], [-7.0, 0], [-4.5, 0], [-2.0, 2], [0.5, 1], [3.0, 1], [5.5, 0], [8.0, 1]]}),
++        ),
++        (
++            json!({"r":{"range":{"field":"v","ranges":[{"to":10},{"from":10,"to":20},{"from":20}]},"aggs":{"s":{"avg":{"field":"f"}}}},
++                         "rf":{"range":{"field":"f","ranges":[{"key":"neg","to":0},{"from":0}]}}}),
++            json!({"r": [["*-10", 1], ["10-20", 2], ["20-*", 3]], "rf": [["neg", 2], ["0-*", 4]]}),
++        ),
++        (
++            json!({"c":{"composite":{"size":3,"sources":[{"g":{"terms":{"field":"g"}}},{"v":{"histogram":{"field":"v","interval":10,"missing_bucket":true}}}]},"aggs":{"m":{"max":{"field":"f"}}}}}),
++            json!({"c": [[{"g": 1, "v": 10.0}, 2], [{"g": 2, "v": -10.0}, 1], [{"g": 2, "v": 30.0}, 1]]}),
++        ),
++        (
++            json!({"c":{"composite":{"size":10,"sources":[{"f":{"terms":{"field":"f","order":"desc","missing_bucket":true}}},{"c":{"terms":{"field":"c"}}}]}}}),
++            json!({"c": [[{"c": "y", "f": 9}, 1], [{"c": "x", "f": 3}, 1], [{"c": "x", "f": 1.5}, 1], [{"c": "z", "f": 0.25}, 1], [{"c": "y", "f": -2}, 1], [{"c": "z", "f": -7.5}, 1], [{"c": "x", "f": null}, 1]]}),
++        ),
++    ]);
++}
++
++#[test]
++fn top_hits_keep_their_sorted_hits() {
++    check_shapes(&[(
++        json!({"a":{"top_hits":{"size":7,"sort":[{"v":"asc"}],"docvalue_fields":["id","f"]}},
++                           "b":{"top_hits":{"size":7,"sort":[{"v":"desc"}],"docvalue_fields":["id"]}},
++                           "c":{"top_hits":{"size":7,"sort":[{"f":"asc"},{"id":"desc"}],"docvalue_fields":["id"]}},
++                           "d":{"terms":{"field":"g"},"aggs":{"t":{"top_hits":{"size":1,"sort":[{"f":"desc"}],"docvalue_fields":["id"]}}}}}),
++        json!({"a": [4, 5, 0, 3, 2, 6, 1], "b": [4, 1, 6, 2, 3, 0, 5], "c": [2, 6, 1, 3, 0, 5, 4], "d": [[1, 2, {"t": [0]}], [2, 2, {"t": [5]}], [3, 1, {"t": [2]}], [4, 1, {"t": [6]}], [5, 1, {"t": [4]}]]}),
++    )]);
++}
++
++#[test]
++fn json_numbers_keep_their_histogram_and_stats() {
++    let request =
++        json!({"h":{"histogram":{"field":"j.n","interval":5}},"s":{"stats":{"field":"j.n"}}});
++    for merge in [false, true] {
++        let s = catalog(merge);
++        for result in [
++            report(&s, request.clone()),
++            distributed(&s, request.clone()),
++        ] {
++            ::std::assert_eq!(
++                shape(&result),
++                json!({"h": [[-5.0, 1], [0.0, 2], [5.0, 1], [10.0, 0], [15.0, 1]]})
++            );
++            ::std::assert_eq!(
++                result["s"],
++                json!({"avg": 5.3, "count": 5, "max": 18.0, "min": -4.0, "sum": 26.5})
++            );
++        }
++    }
++}
++
++#[test]
++fn composite_pages_follow_the_after_key() {
++    let expected = json!([[[{"g": 5, "v": null}, 1], [{"g": 4, "v": 20.0}, 1]], [[{"g": 3, "v": 20.0}, 1], [{"g": 2, "v": -10.0}, 1]], [[{"g": 2, "v": 30.0}, 1], [{"g": 1, "v": 10.0}, 2]], []]);
++    for merge in [false, true] {
++        let s = catalog(merge);
++        let mut after: Option<Json> = None;
++        let mut pages = ::std::vec![];
++        for _ in 0..4 {
++            let mut c = json!({"size":2,"sources":[{"g":{"terms":{"field":"g","order":"desc"}}},
++                {"v":{"histogram":{"field":"v","interval":10,"missing_bucket":true}}}]});
++            if let Some(a) = &after {
++                c["after"] = a.clone();
++            }
++            let page = report(&s, json!({"c":{"composite":c}}));
++            pages.push(shape(&page)["c"].clone());
++            match page["c"].get("after_key") {
++                Some(a) if !a.is_null() => after = Some(a.clone()),
++                _ => break,
++            }
++        }
++        ::std::assert_eq!(Json::Array(pages), expected, "merged={merge}");
++    }
++}
++
++#[test]
++fn erased_sorts_queries_and_fast_values_survive_merges() {
++    for merge in [false, true] {
++        let s = catalog(merge);
++        let id = s.schema().get_field("id").unwrap();
++        for (field, order, expected) in [
++            ("v", Order::Asc, [5, 0, 3, 2, 6, 1, 4]),
++            ("v", Order::Desc, [1, 6, 2, 3, 0, 5, 4]),
++            ("f", Order::Asc, [6, 1, 3, 0, 5, 4, 2]),
++            ("f", Order::Desc, [4, 5, 0, 3, 1, 6, 2]),
++        ] {
++            let hits = TopDocs::with_limit(7).order_by((SortByErasedType::for_field(field), order));
++            let ids = s
++                .search(&AllQuery, &hits)
++                .unwrap()
++                .into_iter()
++                .map(|(_, addr)| {
++                    let d: TantivyDocument = s.doc(addr).unwrap();
++                    d.get_first(id).unwrap().as_u64().unwrap()
++                })
++                .collect::<Vec<_>>();
++            ::std::assert_eq!(ids, expected, "{field} {order:?} merged={merge}");
++        }
++        for (text, expected) in [
++            ("f:>0", 4),
++            ("f:[-2 TO 1.5}", 2),
++            ("g:7", 0),
++            ("j.n:2.5", 1),
++            ("j.n:3", 1),
++            ("j.n:[0 TO 10]", 3),
++            ("v:IN [10 30 -5]", 3),
++            ("v:[10 TO 20]", 3),
++            ("v:{* TO 12]", 3),
++        ] {
++            ::std::assert_eq!(count(&s, text), expected, "{text} merged={merge}");
++        }
++        for field in ["v", "f", "j.n"] {
++            let exists = ExistsQuery::new(field.to_string(), false);
++            ::std::assert_eq!(s.search(&exists, &Count).unwrap(), 6, "{field}");
++        }
++    }
++    let s = catalog(true);
++    let fast = s.segment_reader(0).fast_fields();
++    let v = fast.i64("v").unwrap();
++    let f = fast.f64("f").unwrap();
++    let id = fast.u64("id").unwrap();
++    let mut rows = (0..7u32)
++        .map(|row| {
++            (
++                id.first(row).unwrap(),
++                v.values_for_doc(row).collect::<Vec<_>>(),
++                f.first(row),
++            )
++        })
++        .collect::<Vec<_>>();
++    rows.sort_by_key(|row| row.0);
++    ::std::assert_eq!(
++        rows,
++        [
++            (0, ::std::vec![10], Some(1.5)),
++            (1, ::std::vec![30], Some(-2.0)),
++            (2, ::std::vec![20], None),
++            (3, ::std::vec![12], Some(0.25)),
++            (4, ::std::vec![], Some(9.0)),
++            (5, ::std::vec![-5], Some(3.0)),
++            (6, ::std::vec![25], Some(-7.5))
++        ]
++    );
++}
++
++#[test]
++fn merging_a_sorted_signed_index_keeps_missing_values_on_the_low_side() {
++    for (order, expected) in [
++        (
++            Order::Asc,
++            [None, Some(-7), Some(-3), Some(0), Some(2), Some(5)],
++        ),
++        (
++            Order::Desc,
++            [Some(5), Some(2), Some(0), Some(-3), Some(-7), None],
++        ),
++    ] {
++        let mut builder = Schema::builder();
++        let value = builder.add_i64_field("value", FAST | INDEXED);
++        let index = Index::builder()
++            .schema(builder.build())
++            .settings(IndexSettings {
++                sort_by_field: Some(IndexSortByField {
++                    field: "value".to_string(),
++                    order,
++                }),
++                ..Default::default()
++            })
++            .create_in_ram()
++            .unwrap();
++        let mut w: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
++        w.set_merge_policy(Box::new(NoMergePolicy));
++        for segment in [[Some(-3), None, Some(5)], [Some(2), Some(0), Some(-7)]] {
++            for x in segment {
++                let mut doc = TantivyDocument::default();
++                if let Some(x) = x {
++                    doc.add_i64(value, x);
++                }
++                w.add_document(doc).unwrap();
++            }
++            w.commit().unwrap();
++        }
++        w.merge(&index.searchable_segment_ids().unwrap())
++            .wait()
++            .unwrap();
++        w.wait_merging_threads().unwrap();
++        let s = index.reader().unwrap().searcher();
++        let column = s.segment_reader(0).fast_fields().i64("value").unwrap();
++        let values = (0..6).map(|row| column.first(row)).collect::<Vec<_>>();
++        ::std::assert_eq!(values, expected, "{order:?}");
++    }
 +}
